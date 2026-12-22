@@ -105,6 +105,32 @@ def NoDivergentBypass (cfg : ControlFlowCfg) (target : Nat) : Prop :=
     ∀ ret : Nat, ret ∈ returnBlocks cfg →                   --   for every `return` block `ret`,
       ¬ PathAvoiding cfg [target] u ret                     --   NO path `u ->* ret` bypasses `target`.
 
+/-- Every reachable non-CTA-uniform split block `u` that can reach `target` has no path that ends the
+    thread (`mir.return` or a dead end such as a panic) without passing through `target`. Together with
+    CTA-uniform splits this means that all threads that run to an end execute `target`, or none does.
+    Stronger than `NoDivergentBypass`, which looks only at `mir.return`. -/
+def NoLaneSkips (cfg : ControlFlowCfg) (target : Nat) : Prop :=
+  ∀ u : Nat,
+    PathAvoiding cfg [] 0 u →                               -- For any reachable block `u` (`0 ->* u`),
+    isCtaUniformSplit cfg u = false →                       --   whose outgoing split is NOT CTA-uniform,
+    PathAvoiding cfg [] u target →                          --   and from which `target` is reachable (`u ->* target`):
+    ∀ ex : Nat, ex ∈ exitBlocks cfg →                       --   for every block `ex` where a thread ends,
+      ¬ PathAvoiding cfg [target] u ex                      --   NO path `u ->* ex` bypasses `target`.
+
+/-- What PTX requires of a register `mma.sync.aligned` in block `b`: all 32 lanes of every warp execute
+    the same instruction with none of them gone, and the selectors of a block-scaled form are defined.
+    An `mma` in a loop is refused, because this contract does not count iterations per lane. -/
+def RegisterMmaConvergent (cfg : ControlFlowCfg) (b : Nat) : Prop :=
+  cfg.blockDimX * cfg.blockDimY % 32 = 0 ∧                  -- (1) The block is whole warps, so no warp lacks lanes,
+  activeGuardAt cfg b = .tr ∧                               -- (2) `b` sits outside thread-divergent `if` guards,
+  isCyclicBlockBool cfg b = false ∧                         -- (3) `b` runs at most once per thread,
+  NoLaneSkips cfg b ∧                                       -- (4) no lane returns or panics instead of reaching `b`,
+  (∀ v : Nat, v ∈ laneMayStopBlocks cfg → v ≠ b →           -- (5) no lane can trap in an earlier block,
+    ¬ PathAvoiding cfg [] v b) ∧
+  laneMayStopBeforeMma (cfg.blockAt b).ops = false ∧        --     nor earlier in `b` itself, AND
+  ((cfg.blockAt b).ops.all fun                              -- (6) every selector is a constant that PTX defines.
+    | .registerMma selectorsOk => selectorsOk | _ => true) = true
+
 /-- Structural CFG obligations for `uniform_barriers` on a refined `ControlFlowCfg`:
     at least one barrier synchronizes the kernel, every `sync_threads()` and signaled
     `mbarrier` wait executes in thread-uniform control flow across all paths from entry `0`
@@ -136,8 +162,10 @@ def UniformBarriersCfg (cfg : ControlFlowCfg) : Prop :=
     (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY = true) ∧ -- and warp-convergent control flow, AND
   (∀ pBlk : Nat, pBlk ∈ exposedPdlDepBlocks cfg →           --   (8) when PDL (`griddepcontrol`) is active, every global/TMA
     ¬ PathAvoiding cfg (pdlDominatorsFor cfg pBlk) 0 pBlk) ∧ --      access or `trigger_dependents` is dominated from entry `0` by `grid::dependency::wait()`, AND
-  validMbarArrivalCounts cfg = true ∧                       --   (9) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
-  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --  (10) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
+  (∀ mBlk : Nat, mBlk ∈ registerMmaBlocks cfg →             --   (9) every register `mma.sync.aligned` runs on whole warps
+    RegisterMmaConvergent cfg mBlk) ∧                       --       with defined selectors, AND
+  validMbarArrivalCounts cfg = true ∧                       --  (10) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
+  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --  (11) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
     tmemAllocSites cfg = [] →
     SafeCtaExecution false cfg ∧ NoUnbackpressuredLoop cfg) --       `mbarrier` & TMA `S2G` proxy/wait invariants hold on all paths.
 

@@ -204,6 +204,11 @@ inductive MirCfgNote where
   | tmemFenceAfterSync
   /-- Synchronous warp vote/redux/match collective (`nvvm.vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `maskVar`. -/
   | warpVoteSync (maskVar : Nat)
+  /-- Register `mma.sync.aligned`. `selectors` pairs each selector operand of a block-scaled form
+      with the values PTX defines for it (empty for forms without selectors). -/
+  | registerMma (selectors : List (Nat × List Nat))
+  /-- A call after which this lane may not continue (the callee may trap or never return). -/
+  | laneMayStop
   /-- Cluster barrier arrival `barrier_cluster_arrive*` (`isRelaxed = true` for `.relaxed` arrive). -/
   | clusterArrive (isRelaxed : Bool := false)
   /-- Cluster barrier wait `barrier_cluster_wait*`. -/
@@ -431,6 +436,8 @@ structure MirFunc where
   numBarriers : Nat := 0
   /-- `SharedArray` IDs proved race-free (`no_data_race`), whose uniform-index reads are CTA-uniform. -/
   raceFreeShared : List Nat := []
+  /-- `Stmt.assertCond` IDs proved redundant (`MirAssertRedundant`), which therefore never trap a lane. -/
+  redundantAsserts : List Nat := []
   /-- Topologically ordered basic blocks (`0` is the entry block). -/
   blocks : List BasicBlock
   deriving Repr, DecidableEq

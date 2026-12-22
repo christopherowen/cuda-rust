@@ -1060,7 +1060,14 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
       · rw [if_neg hwc] at hstep ⊢
         injection hstep with hstep; subst hstep
         exact ⟨conc, rfl, hsub⟩
-  | gridDepWait | gridDepTrigger | globalMemAccess =>     -- Case 18b'': PDL / global access markers preserve `CtaState`
+  | registerMma selectorsOk =>                            -- Case 18b''': register `mma.sync` checks selectors + 32-lane warp convergence
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hwc : (!selectorsOk || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY) = true
+      · rw [if_pos hwc] at hstep; contradiction
+      · rw [if_neg hwc] at hstep ⊢
+        injection hstep with hstep; subst hstep
+        exact ⟨conc, rfl, hsub⟩
+  | gridDepWait | gridDepTrigger | globalMemAccess | laneMayStop => -- Case 18b'': PDL / global access / lane-stop markers preserve `CtaState`
       dsimp only [stepOp] at hstep ⊢
       injection hstep with hstep; subst hstep
       exact ⟨conc, rfl, hsub⟩

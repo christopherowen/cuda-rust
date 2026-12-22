@@ -356,6 +356,21 @@ theorem warp_vote_convergent : ControlFlow.UniformBarriersCfg warpVoteConvergent
   CudaOxide.Proofs.ControlFlow.uniform_barriers_cfg_of_stateMap
     (inv := CudaOxide.Proofs.ControlFlow.inferStateMap warpVoteConvergentCfg) (by decide)
 
+/-- A register `mma` with defined selectors (`CfgOp.registerMma true`) that all lanes reach satisfies
+    `UniformBarriersCfg`. The lane-dependent `if` before it fills registers, and both sides meet again. -/
+def registerMmaConvergentCfg : ControlFlow.ControlFlowCfg :=
+  { blockDimX := 32, blockDimY := 1, numShared := 0, numBarriers := 0
+  , blocks := [
+      { succs := [(.unknown, 1), (.unknown, 2)] },
+      { ops := [.globalMemAccess], succs := [(.always, 2)] },
+      { ops := [.registerMma true], succs := [(.unknown, 3), (.unknown, 4)] },
+      { ops := [.laneMayStop], succs := [(.always, 4)] },
+      { isReturn := true } ] }
+
+theorem register_mma_convergent : ControlFlow.UniformBarriersCfg registerMmaConvergentCfg :=
+  CudaOxide.Proofs.ControlFlow.uniform_barriers_cfg_of_stateMap
+    (inv := CudaOxide.Proofs.ControlFlow.inferStateMap registerMmaConvergentCfg) (by decide)
+
 namespace GlobalDeviceAtomicCounter
 /-- Multi-CTA `.device`-scoped `fetch_add` + `atomicStore` on `done[0]` satisfies `MirNoGlobalRace`. -/
 def atomicCounterFunc : CudaOxide.Mir.Program.MirFunc :=

@@ -83,6 +83,7 @@ What is a **Verification Condition (`VC`)**? It is the plain `Nat` inequality ex
 | `no_data_race(SMEM)`         | `Program.MirNoSharedRace`                     | `Program.vcNoSharedRace_of_table` + `mir_vc`   |
 | `writes_all_elems(slice)`    | `Program.MirWritesAllElems`                   | `Program.vcWritesAllElems` + `mir_vc`          |
 | `uniform_barriers`           | `ControlFlow.UniformBarriers`                 | `ControlFlow.uniform_barriers_of_stateMap`     |
+|*(part of it, on `wmma::mma_*`)* | `ControlFlow.RegisterMmaConvergent`        | `ControlFlow.registerMmaConvergent_of_check`   |
 | `tmem_lifecycle`             | `ControlFlow.TmemLifecycle` + `MirNoOobTmem`  | `ControlFlow.tmem_lifecycle_of_stateMap`       |
 |*(auto on `map_shared_rank`)* | `Program.MirNoOobClusterRank`                 | `Program.vcNoOobClusterRank_of_table` + `mir_vc`|
 |*(auto on `mir.assert`)*      | `Program.MirAssertRedundant`                  | `Program.vcAssertRedundant_of_table` + `mir_vc`|

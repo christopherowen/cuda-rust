@@ -479,7 +479,7 @@ fn summarize_lean_proof_failure(lean_source: &str, combined: &str) -> String {
                 || snippet.contains("mirUni_valid")
             {
                 push_unique(
-                    "`uniform_barriers` failed: check that `sync_threads()` / `mbarrier` waits are reached uniformly across threads, `SharedArray` reads follow initialized barriers, and async TMA / proxy fences are ordered and drained before reuse or return.",
+                    "`uniform_barriers` failed: check that `sync_threads()` / `mbarrier` waits are reached uniformly across threads, `SharedArray` reads follow initialized barriers, and async TMA / proxy fences are ordered and drained before reuse or return. A register `mma` also needs all 32 lanes of every warp to reach it once (no lane-dependent branch around it, no lane that can return or panic before it, no loop around it) and constant selectors in the range PTX defines.",
                 );
             } else if snippet.contains("cfgTmem_valid")
                 || snippet.contains("verify_tmem_lifecycle")

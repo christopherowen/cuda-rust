@@ -342,6 +342,7 @@ def stmtUsedVars : Stmt → List Nat
   | .cfgNote (.mbarInit _ v) | .cfgNote (.tmaWaitGroupRead v) | .cfgNote (.warpVoteSync v)
   | .cfgNote (.warpElect v) | .cfgNote (.namedBarrier _ v _) | .cfgNote (.multicastMask v)
   | .cfgNote (.mbarClusterAddr _ v) | .cfgNote (.cpAsyncWaitGroup v) => [v]
+  | .cfgNote (.registerMma selectors) => selectors.map Prod.fst
   | .syncThreads | .clusterSync _ | .syncWarp none | .cfgNote _ => []
 
 /-- Collect variables read before being overwritten inside `stmts`. -/

@@ -17,7 +17,7 @@ use dialect_mir::types::{
     MirStructType, MirTupleType,
 };
 use dialect_nvvm::ops::{
-    ClusterBarrierModeAttr, ClusterBarrierOp,
+    ClusterBarrierModeAttr, ClusterBarrierOp, RegisterMmaKindAttr, RegisterMmaOp,
     atomic::{
         AtomicScope as NvvmAtomicScope, NvvmAtomicCmpxchgOp, NvvmAtomicLoadOp,
         NvvmAtomicOpInterface, NvvmAtomicRmwOp, NvvmAtomicStoreOp,
@@ -138,6 +138,12 @@ pub enum MirCfgNote {
     TmemFenceAfterSync,
     /// Synchronous warp collective (`vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `mask_var`.
     WarpVoteSync(usize),
+    /// Register `mma.sync.aligned`, with `(selector_var, values PTX defines)` for each selector
+    /// operand of a block-scaled form.
+    RegisterMma(Vec<(usize, Vec<u64>)>),
+    /// A call after which this lane may not continue, because the callee may trap or not return.
+    /// Written only into kernels that contain a register `mma`.
+    LaneMayStop,
     /// Cluster barrier arrival (`is_relaxed`).
     ClusterArrive(bool),
     /// Cluster barrier wait.
@@ -310,6 +316,8 @@ pub struct MirProgramData {
     pub candidate_asserts: Vec<(usize, Ptr<Operation>)>,
     /// True when at least one `cluster::map_shared_rank*` (`Stmt.clusterRankCheck`) was emitted.
     pub has_cluster_rank_checks: bool,
+    /// True when the kernel contains a register `mma`, so that lanes that may trap matter.
+    pub has_register_mma: bool,
 }
 
 /// Return true when `ty` is an unsigned integer type (`8`, `16`, `32`, `64`), `1` for `i1`, or `0` otherwise.
@@ -382,6 +390,31 @@ fn is_pure_nvvm_value_op(opid: &str) -> bool {
                 | "nvvm.fma_relu_f16x2"
                 | "nvvm.fma_sat_f16x2"
         )
+}
+
+/// Selector operands of a register `mma`, as `(operand index, values PTX defines)`.
+///
+/// Only the block-scaled kinds have selectors. Their operands are `C[4], A[4], B[2]`, then
+/// `scale, byte_id, thread_id` for A and the same three for B. PTX defines `thread_id_a` in `0..=1`
+/// and `thread_id_b` in `0..=3`; `byte_id` is in `0..=3` for `scale_vec::1X` (`mxf8f6f4`), and `0`
+/// or `2` for `scale_vec::2X` (`mxf4`). Returns `None` when a block-scaled op has another shape.
+fn register_mma_selectors(
+    kind: RegisterMmaKindAttr,
+    num_operands: usize,
+) -> Option<Vec<(usize, Vec<u64>)>> {
+    let byte_ids = match kind {
+        RegisterMmaKindAttr::Standard | RegisterMmaKindAttr::F8f6f4 => return Some(Vec::new()),
+        RegisterMmaKindAttr::Mxf8f6f4 => vec![0, 1, 2, 3],
+        RegisterMmaKindAttr::Mxf4 => vec![0, 2],
+    };
+    (num_operands == 16).then(|| {
+        vec![
+            (11, byte_ids.clone()),
+            (12, vec![0, 1]),
+            (14, byte_ids),
+            (15, vec![0, 1, 2, 3]),
+        ]
+    })
 }
 
 /// Minimal syntactic provenance tag tracked solely to expand `extract_field` on slice
@@ -1333,6 +1366,12 @@ pub(super) fn translate_mir_program(
     let mut next_assert_id = 0usize;
     let mut ptr_assert_map: HashMap<Value, (usize, Ptr<Operation>)> = HashMap::new();
     let mut candidate_asserts: Vec<(usize, Ptr<Operation>)> = Vec::new();
+    let has_register_mma = rpo_old.iter().any(|&old_idx| {
+        graph.blocks[old_idx]
+            .deref(ctx)
+            .iter(ctx)
+            .any(|op| op_name(ctx, op) == "nvvm.register_mma")
+    });
     let mut struct_fields: HashMap<Value, Vec<(usize, Option<LocalTag>)>> = HashMap::new();
     let mut alloca_vars: HashMap<Value, Vec<(usize, Option<LocalTag>)>> = HashMap::new();
     let mut smem_desc_ready: HashSet<usize> = HashSet::new();
@@ -3022,6 +3061,15 @@ pub(super) fn translate_mir_program(
                             ),
                         ));
                     }
+                    // The callee's body is not modeled. Unless it is a pure scalar operation, it may
+                    // trap or not return, which a register `mma` after it could not tolerate.
+                    let is_thread_id = is_cuda_dev
+                        && ["index_1d", "coord_2d_u32", "lane_id"]
+                            .iter()
+                            .any(|name| callee.contains(name));
+                    if has_register_mma && !is_pure_intrinsic && !is_thread_id {
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::LaneMayStop));
+                    }
                     {
                         let res = op.get_result(0);
                         let res_vid = val_ids[&res];
@@ -4066,6 +4114,48 @@ pub(super) fn translate_mir_program(
                     let res = op.get_result(0);
                     stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
                 }
+                "nvvm.register_mma" => {
+                    if !spec.uniform_barriers {
+                        return Err(reject(
+                            &opid,
+                            "a register `mma` in a #[verify] kernel requires `uniform_barriers`",
+                        ));
+                    }
+                    // Its operands are plain numbers, so a tracked pointer or handle must not reach it.
+                    if op.operands().any(|v| {
+                        !matches!(
+                            tags.get(&v),
+                            None | Some(
+                                LocalTag::ScalarWrapper(_)
+                                    | LocalTag::Index1DWrapper(_)
+                                    | LocalTag::UnverifiedPtr
+                            )
+                        )
+                    }) {
+                        return Err(reject(
+                            &opid,
+                            "a tracked pointer or handle cannot be an operand of a register `mma`",
+                        ));
+                    }
+                    let kind = RegisterMmaOp::new(op_ptr).kind_or_inferred(ctx);
+                    let Some(selectors) = register_mma_selectors(kind, op.get_num_operands())
+                    else {
+                        return Err(reject(
+                            &opid,
+                            "unexpected operand count for a block-scaled register `mma`",
+                        ));
+                    };
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::RegisterMma(
+                        selectors
+                            .into_iter()
+                            .map(|(idx, allowed)| (val_ids[&op.get_operand(idx)], allowed))
+                            .collect(),
+                    )));
+                    for idx in 0..op.get_num_results() {
+                        let res = op.get_result(idx);
+                        stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
+                    }
+                }
                 _ if is_pure_nvvm_value_op(&opid) && op.get_num_results() == 1 => {
                     for arg_v in op.operands() {
                         if let Some(tag) = tags.get(&arg_v) {
@@ -4235,6 +4325,7 @@ pub(super) fn translate_mir_program(
             blocks: mir_blocks,
             candidate_asserts,
             has_cluster_rank_checks,
+            has_register_mma,
         }),
         proven_assert_ops,
     })
@@ -4313,6 +4404,9 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             | MirCfgNote::MbarClusterAddr(_, r)
             | MirCfgNote::CpAsyncWaitGroup(r),
         ) => out.push(*r),
+        MirStmt::CfgNote(MirCfgNote::RegisterMma(selectors)) => {
+            out.extend(selectors.iter().map(|(var, _)| *var));
+        }
         MirStmt::SyncThreads | MirStmt::ClusterSync(_) | MirStmt::CfgNote(_) => {}
     }
 }

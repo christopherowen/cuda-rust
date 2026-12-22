@@ -763,7 +763,9 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   (requires `uniform_barriers` on `SharedArray` statics)
 /// - `disjoint_writes(c)`: distinct launched threads never write the same slot
 /// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
-/// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe
+/// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe, and all 32 lanes of
+///   every warp execute each register `mma` with selectors that PTX defines, so the kernel calls
+///   `wmma::mma_*` without `unsafe`
 /// - `tmem_lifecycle`: Blackwell `TMEM` bounds, warpgroup slices, and async order
 ///
 /// ```ignore

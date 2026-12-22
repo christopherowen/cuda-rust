@@ -173,7 +173,7 @@ inductive CfgPtrOrigin where
   deriving Repr, BEq, DecidableEq
 
 /-- Step one basic block's local + persistent `Assoc16` CFG maps and emit ordered `List CfgOp`. -/
-def stepBlockCfgMaps16 (f : MirFunc) (hasPdl hasRelaxedArr : Bool)
+def stepBlockCfgMaps16 (f : MirFunc) (hasPdl hasRelaxedArr hasMma : Bool)
     (isLocal isStableGlobal : Nat → Bool)
     (hdrEntryConsts hdrRoots entryParamW : Assoc16 Nat)
     (gC : Assoc16 Nat)
@@ -445,8 +445,12 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl hasRelaxedArr : Bool)
             | some .global => if hasPdl then [.globalMemAccess] else []
             | _ => []
           ((lC, lR, lCp, lPure, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gpure, gcv), op.foldl (fun a x => x :: a) opsR)
-      | .barrierSlotCheck _ | .assertCond _ _ | .clusterRankCheck _ =>
+      | .barrierSlotCheck _ | .clusterRankCheck _ =>
           ((lC, lR, lCp, lPure, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gpure, gcv), opsR)
+      | .assertCond assertId _ =>
+          -- Only a register `mma` cares whether a lane can trap, so other kernels keep their exact CFG.
+          let opsR' := if hasMma && !f.redundantAsserts.contains assertId then .laneMayStop :: opsR else opsR
+          ((lC, lR, lCp, lPure, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gpure, gcv), opsR')
       | .syncThreads =>
           ((lC, lR, lCp, lPure, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gpure, gcv), .syncThreads :: opsR)
       | .clusterSync fromWait =>
@@ -519,6 +523,12 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl hasRelaxedArr : Bool)
             | .tmemFenceAfterSync => [.tmemFenceAfterSync]
             | .warpVoteSync maskVar =>
                 if ((lkC maskVar).getD 0) % 4294967296 == 4294967295 then [.warpSyncFull] else []
+            | .registerMma selectors =>
+                [.registerMma (selectors.all fun (sel, allowed) =>
+                  match lkC sel with
+                  | some c => allowed.contains c
+                  | none => false)]
+            | .laneMayStop => if hasMma then [.laneMayStop] else []
             | .clusterArrive isRel => [.clusterArrive isRel]
             | .clusterWait => [.clusterWait (!hasRelaxedArr)]
             | .warpElect maskVar =>
@@ -784,6 +794,9 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
   let hasRelaxedArr := f.blocks.any fun blk => blk.stmts.any fun
     | .cfgNote (.clusterArrive true) => true
     | _ => false
+  let hasMma := f.blocks.any fun blk => blk.stmts.any fun
+    | .cfgNote (.registerMma _) => true
+    | _ => false
   let gCopy : Assoc16 Nat := f.blocks.foldl (fun acc blk =>
     blk.stmts.foldl (fun a st =>
       match st with
@@ -809,7 +822,7 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
     let gCE0 := Assoc16.ofList argCE
     let (resRev, gFinal) := f.blocks.foldl (fun (outs, (gp, gce, gcg, gmb, gpm, guk, gpure, gcv)) blk =>
       let (locOut, gNext, ops) :=
-        stepBlockCfgMaps16 f hasPdl hasRelaxedArr isLocal isStableGlobal hdrEntryConsts hdrRoots entryParamW gConstMap gRangeMap gCopy gp gce gcg gmb gpm guk gpure gcv blk.stmts
+        stepBlockCfgMaps16 f hasPdl hasRelaxedArr hasMma isLocal isStableGlobal hdrEntryConsts hdrRoots entryParamW gConstMap gRangeMap gCopy gp gce gcg gmb gpm guk gpure gcv blk.stmts
       ((locOut, ops) :: outs, gNext))
       ([], (gPO0, gCE0, Assoc16.empty, Assoc16.empty, Assoc16.empty, Assoc16.empty, Assoc16.empty, NatSet16.empty))
     (resRev.reverse, gFinal)

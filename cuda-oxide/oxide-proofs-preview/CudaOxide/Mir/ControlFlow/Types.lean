@@ -427,6 +427,11 @@ inductive CfgOp where
   | tmemFenceAfterSync
   /-- Full-warp (`0xFFFF_FFFF`) synchronous warp collective (`vote.sync`, `redux.sync`, `match.sync`, `bar.warp.sync`). -/
   | warpSyncFull
+  /-- Register `mma.sync.aligned`, which all 32 lanes of a warp must execute together
+      (`selectorsOk` = every selector operand is a constant that PTX defines). -/
+  | registerMma (selectorsOk : Bool)
+  /-- A point where one lane may stop without returning (an unproven `mir.assert`, or an opaque call). -/
+  | laneMayStop
   /-- Programmatic Dependent Launch wait (`grid::dependency::wait`, PTX `griddepcontrol.wait`). -/
   | gridDepWait
   /-- Programmatic Dependent Launch trigger (`grid::dependency::trigger_dependents`, PTX `griddepcontrol.launch_dependents`). -/

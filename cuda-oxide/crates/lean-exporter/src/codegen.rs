@@ -163,6 +163,15 @@ fn format_cfg_note(note: &MirCfgNote) -> String {
         MirCfgNote::TmemFenceBeforeSync => ".tmemFenceBeforeSync".to_string(),
         MirCfgNote::TmemFenceAfterSync => ".tmemFenceAfterSync".to_string(),
         MirCfgNote::WarpVoteSync(mv) => format!("(.warpVoteSync {mv})"),
+        MirCfgNote::RegisterMma(selectors) => {
+            let list = selectors
+                .iter()
+                .map(|(var, allowed)| format!("({var}, {allowed:?})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("(.registerMma [{list}])")
+        }
+        MirCfgNote::LaneMayStop => ".laneMayStop".to_string(),
         MirCfgNote::ClusterArrive(is_rel) => format!("(.clusterArrive {is_rel})"),
         MirCfgNote::ClusterWait => ".clusterWait".to_string(),
         MirCfgNote::WarpElect(mv) => format!("(.warpElect {mv})"),
@@ -377,6 +386,19 @@ fn render_mir_program_module(
             .join(", ");
         format!("  , raceFreeShared := [{rfs}]\n")
     };
+    // The asserts that `verify_assert_redundant_*` proves cannot trap a lane before a register `mma`.
+    let redundant_asserts_line =
+        if program.has_register_mma && !program.candidate_asserts.is_empty() {
+            let ids = program
+                .candidate_asserts
+                .iter()
+                .map(|(aid, _)| aid.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("  , redundantAsserts := [{ids}]\n")
+        } else {
+            String::new()
+        };
 
     let need_uniform_barriers =
         spec.uniform_barriers || (program.num_barriers > 0 && !spec.tmem_lifecycle);
@@ -452,7 +474,7 @@ fn render_mir_program_module(
              , requires := [{}]\n  \
              , sharedDecls := [{}]\n  \
              , numBarriers := {}\n\
-             {rf_shared_line}  , blocks := [\n{}\n    ]\n  }}\n\n\
+             {rf_shared_line}{redundant_asserts_line}  , blocks := [\n{}\n    ]\n  }}\n\n\
              cfg_def_mir_control_flow mirFunc\n\n\
              {}\n\n\
              {}\n\n\
@@ -674,7 +696,7 @@ fn render_mir_program_module(
          , requires := [{}]\n  \
          , sharedDecls := [{}]\n  \
          , numBarriers := {}\n\
-         {rf_shared_line}  , blocks := [\n{}\n    ]\n  }}\n\n\
+         {rf_shared_line}{redundant_asserts_line}  , blocks := [\n{}\n    ]\n  }}\n\n\
          {cfg_section}{}\n\n\
          {}\n\n\
          end CudaOxide.Generated\n",

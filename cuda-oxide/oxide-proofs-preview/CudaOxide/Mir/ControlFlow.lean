@@ -787,7 +787,12 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
         none
       else
         some st
-  | .gridDepWait | .gridDepTrigger | .globalMemAccess =>
+  | .registerMma selectorsOk =>
+      if !selectorsOk || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY then
+        none
+      else
+        some st
+  | .gridDepWait | .gridDepTrigger | .globalMemAccess | .laneMayStop =>
       some st
   | .tmemDealloc cols isCg2 =>
       if (isCg2 && cfg.clusterDimX != 2)
@@ -1061,6 +1066,28 @@ def warpSyncBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     (cfg.blockAt b).ops.any fun | .warpSyncFull | .syncWarp _ => true | _ => false
 
+/-- Indices of all basic blocks in `cfg` containing a register `mma.sync.aligned`. -/
+def registerMmaBlocks (cfg : ControlFlowCfg) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).ops.any fun | .registerMma _ => true | _ => false
+
+/-- Indices of all basic blocks in `cfg` containing a `.laneMayStop`. -/
+def laneMayStopBlocks (cfg : ControlFlowCfg) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).ops.any fun | .laneMayStop => true | _ => false
+
+/-- Indices of all basic blocks in `cfg` where a thread ends: `mir.return` blocks and blocks with no
+    successor (`mir.unreachable`, the end of a panic path). -/
+def exitBlocks (cfg : ControlFlowCfg) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).isReturn || (cfg.blockAt b).succs.isEmpty
+
+/-- True when some `.laneMayStop` comes before a register `mma` in the ordered op list `ops`. -/
+def laneMayStopBeforeMma : List CfgOp → Bool
+  | [] => false
+  | .laneMayStop :: rest => rest.any fun | .registerMma _ => true | _ => false
+  | _ :: rest => laneMayStopBeforeMma rest
+
 /-- Indices of all basic blocks in `cfg` containing an ordered cluster synchronization (`.clusterSync` or `.clusterWait true`). -/
 def clusterSyncBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
@@ -1106,13 +1133,13 @@ def signaledMbarReadyBlocks (cfg : ControlFlowCfg) : List Nat :=
       | _ => none
   raw.filter fun dst => activeGuardAt cfg dst == .tr
 
-/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` / `namedBarrier` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
+/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` / `registerMma` / `namedBarrier` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
 def countEffectiveBarriers (cfg : ControlFlowCfg) : Nat :=
   let syncCount := (cfg.blocks.map fun blk =>
     (blk.ops.filter fun
       | .syncThreads | .clusterSync | .clusterArrive _ | .clusterWait _
       | .namedBarrier _ _ _ | .cpAsyncWaitGroup _
-      | .warpSyncFull | .syncWarp _ | .gridDepWait | .gridDepTrigger => true
+      | .warpSyncFull | .syncWarp _ | .registerMma _ | .gridDepWait | .gridDepTrigger => true
       | _ => false).length).sum
   let sig := signaledBarrierIds cfg
   let mbarCount := (cfg.blocks.flatMap fun blk =>

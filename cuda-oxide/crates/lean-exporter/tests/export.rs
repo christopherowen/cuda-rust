@@ -22,6 +22,8 @@ const FIXTURE: &str = include_str!("../fixtures/arithmetic.mir");
 const VECADD_FIXTURE: &str = include_str!("../fixtures/vecadd.mir");
 const SGEMM_TILED_FIXTURE: &str = include_str!("../fixtures/sgemm_tiled.mir");
 const WARP_REDUCE_FIXTURE: &str = include_str!("../fixtures/warp_reduce.mir");
+/// A 32-thread kernel with one block-scaled register `mma.sync` that all lanes reach.
+const REGISTER_MMA_FIXTURE: &str = include_str!("../fixtures/register_mma.mir");
 const SUBWARP_MULTIBUF_FIXTURE: &str = include_str!("../fixtures/subwarp_multibuf.mir");
 const ASYNC_COPY_FIXTURE: &str = include_str!("../fixtures/async_copy_stage.mir");
 const TCGEN05_MATMUL_FIXTURE: &str = include_str!("../fixtures/tcgen05_matmul.mir");
@@ -3006,6 +3008,11 @@ builtin.module @opaque_id_collision {
         ),
         ("sgemm_tiled_raw", SGEMM_TILED_FIXTURE, "sgemm_tiled_raw"),
         ("warp_reduce_sum", WARP_REDUCE_FIXTURE, "warp_reduce_sum"),
+        (
+            "register_mma_tile",
+            REGISTER_MMA_FIXTURE,
+            "register_mma_tile",
+        ),
         ("block_reduce_sum", WARP_REDUCE_FIXTURE, "block_reduce_sum"),
         (
             "subwarp_bit_split_stage",
@@ -3352,6 +3359,9 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
             | MirCfgNote::MbarClusterAddr(_, r)
             | MirCfgNote::CpAsyncWaitGroup(r),
         ) => vec![*r],
+        MirStmt::CfgNote(MirCfgNote::RegisterMma(selectors)) => {
+            selectors.iter().map(|(var, _)| *var).collect()
+        }
         MirStmt::SyncThreads | MirStmt::ClusterSync(_) | MirStmt::CfgNote(_) => Vec::new(),
     }
 }
@@ -3869,6 +3879,11 @@ fn all_mir_program_fixtures_preserve_cross_block_register_disjointness() {
         ),
         ("sgemm_tiled_raw", SGEMM_TILED_FIXTURE, "sgemm_tiled_raw"),
         ("warp_reduce_sum", WARP_REDUCE_FIXTURE, "warp_reduce_sum"),
+        (
+            "register_mma_tile",
+            REGISTER_MMA_FIXTURE,
+            "register_mma_tile",
+        ),
         ("block_reduce_sum", WARP_REDUCE_FIXTURE, "block_reduce_sum"),
         (
             "subwarp_bit_split_stage",
@@ -4680,4 +4695,117 @@ builtin.module @loop_copy_ux {
     let loop_copy_lean = export_named_source(loop_copy_mir, "k_loop_copy").unwrap();
     lean_exporter::runner::check_generated_lean(&loop_copy_lean, &lean_dir)
         .expect("3-step loop-carried unknown chain (prev3 <- prev2 <- prev1 <- loaded) must stabilize and prove cleanly");
+}
+
+/// Applies `edits` to the register `mma` fixture. Each `from` must occur exactly once.
+fn edited_register_mma(edits: &[(&str, &str)]) -> String {
+    edits
+        .iter()
+        .fold(REGISTER_MMA_FIXTURE.to_string(), |mir, (from, to)| {
+            assert_eq!(mir.matches(from).count(), 1, "`{from}` must occur once");
+            mir.replacen(from, to, 1)
+        })
+}
+
+#[test]
+fn verifies_register_mma_and_rejects_partial_warps_and_bad_selectors() {
+    let lean = export_named_source(REGISTER_MMA_FIXTURE, "register_mma_tile")
+        .expect("transcribes the register mma fixture");
+    assert_eq!(lean.matches("(.cfgNote (.registerMma [").count(), 1);
+    for allowed in ["[0, 1, 2, 3]", "[0, 1]"] {
+        assert!(lean.contains(allowed), "missing selector range {allowed}");
+    }
+    // An assert may only be taken out of the lane-stopping set when its own theorem is in the module.
+    let listed = lean
+        .split("redundantAsserts := [")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("the bounds check before the mma is listed");
+    assert!(!listed.is_empty());
+    for id in listed.split(", ") {
+        assert!(lean.contains(&format!("theorem verify_assert_redundant_{id} :")));
+    }
+
+    // Without `uniform_barriers` nothing would check the warp, so the exporter must refuse.
+    let unchecked =
+        edited_register_mma(&[(", verify_uniform_barriers: builtin.string \"true\"", "")]);
+    let error = export_named_source(&unchecked, "register_mma_tile")
+        .expect_err("a register mma requires uniform_barriers");
+    assert!(error.to_string().contains("uniform_barriers"), "{error}");
+
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+    lean_exporter::runner::check_generated_lean(&lean, &lean_dir)
+        .expect("Lean 4 accepts a register mma that the whole warp reaches");
+
+    let lane_zero = "        z32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        lane_zero = mir.eq (tx32, z32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;\n";
+    let multiply = "      ^multiply(w: builtin.integer ui32):\n";
+    let branch = |then: &str, other: &str, operands: &str, sizes: &str, types: &str| {
+        format!(
+            "      ^multiply(m: builtin.integer ui32):\n{lane_zero}        mir.cond_br (lane_zero{operands}) [^{then}, ^{other}] [builtin_operand_segment_sizes: builtin.operand_segment_sizes {sizes}]: <(builtin.integer i1{types}) -> ()>\n\n      ^only(w: builtin.integer ui32):\n"
+        )
+    };
+    let one = ", builtin.integer ui32";
+    // `if lane == 0 { mma }`, and `if lane == 0 { return; } mma`.
+    let only_lane_zero =
+        edited_register_mma(&[(multiply, &branch("only", "exit", ", m", "[1, 1, 0]", one))]);
+    let lane_zero_returns =
+        edited_register_mma(&[(multiply, &branch("exit", "only", ", m", "[1, 0, 1]", one))]);
+    // The word read from memory decides which lanes return.
+    let data_returns = only_lane_zero.replace("mir.eq (tx32, z32)", "mir.eq (m, z32)");
+    // The bounds check before the mma is no longer provable, so it may trap one lane.
+    let unproven_bound =
+        edited_register_mma(&[("a_ok = mir.lt (idx, a_len)", "a_ok = mir.lt (a_len, idx)")]);
+    let partial_warp = edited_register_mma(&[
+        (
+            "reqntid_x: builtin.integer <32: ui32>",
+            "reqntid_x: builtin.integer <48: ui32>",
+        ),
+        (
+            "value: builtin.integer <32: ui64>",
+            "value: builtin.integer <48: ui64>",
+        ),
+    ]);
+    let byte_out_of_range = edited_register_mma(&[(
+        "byte_a = mir.constant () [] [value: builtin.integer <0: ui16>]",
+        "byte_a = mir.constant () [] [value: builtin.integer <4: ui16>]",
+    )]);
+    let thread_out_of_range = edited_register_mma(&[(
+        "thread_a = mir.constant () [] [value: builtin.integer <1: ui16>]",
+        "thread_a = mir.constant () [] [value: builtin.integer <2: ui16>]",
+    )]);
+    let runtime_selector = edited_register_mma(&[(
+        "byte_a = mir.constant () [] [value: builtin.integer <0: ui16>]: <() -> (builtin.integer ui16)>",
+        "byte_a = mir.cast (w) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui16)>",
+    )]);
+    for (mir, what) in [
+        (&only_lane_zero, "a register mma that only lane 0 reaches"),
+        (&lane_zero_returns, "a register mma after lane 0 returned"),
+        (
+            &data_returns,
+            "a register mma after a data-dependent return",
+        ),
+        (
+            &unproven_bound,
+            "a register mma after a bounds check that may trap",
+        ),
+        (&partial_warp, "a register mma in a block of 48 threads"),
+        (&byte_out_of_range, "a register mma with byte_id_a = 4"),
+        (&thread_out_of_range, "a register mma with thread_id_a = 2"),
+        (
+            &runtime_selector,
+            "a register mma with a selector read at run time",
+        ),
+    ] {
+        let lean = export_named_source(mir, "register_mma_tile")
+            .unwrap_or_else(|error| panic!("{what} still transcribes: {error}"));
+        let error = lean_exporter::runner::check_generated_lean(&lean, &lean_dir)
+            .expect_err(what)
+            .to_string();
+        assert!(
+            error.contains("`uniform_barriers` failed") || what.contains("may trap"),
+            "{what}: {error}"
+        );
+    }
 }

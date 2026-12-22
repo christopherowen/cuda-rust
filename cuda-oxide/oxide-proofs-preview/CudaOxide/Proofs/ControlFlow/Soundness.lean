@@ -465,6 +465,62 @@ theorem noDivergentBypass_of_checkWith {cfg revCfg : ControlFlowCfg} {reach0 : L
   rw [hnotUni, huTgt, huRet] at huCheck
   contradiction
 
+/-- Two-backward-walk checker for `NoLaneSkips`, like `checkNoDivergentBypassWith` over `exitBlocks`. -/
+def checkNoLaneSkipsWith (cfg revCfg : ControlFlowCfg) (reach0 exits : List Nat) (target : Nat) : Bool :=
+  let fuel := cfg.blocks.length + 1
+  let reachesTarget := bfsWaveAvoiding revCfg [] fuel [target] []
+  let reachesExitAvoid := bfsWaveAvoiding revCfg [target] fuel exits []
+  validBackwardSuperset cfg [] [target] reachesTarget &&
+  validBackwardSuperset cfg [target] exits reachesExitAvoid &&
+  (reach0.all fun u =>
+    isCtaUniformSplit cfg u || !reachesTarget.contains u || !reachesExitAvoid.contains u)
+
+/-- Soundness of `checkNoLaneSkipsWith`. -/
+theorem noLaneSkips_of_checkWith {cfg revCfg : ControlFlowCfg} {reach0 : List Nat} {target : Nat}
+    (hfwd0 : validForwardSuperset cfg reach0 = true)
+    (h : checkNoLaneSkipsWith cfg revCfg reach0 (exitBlocks cfg) target = true) :
+    NoLaneSkips cfg target := by
+  unfold checkNoLaneSkipsWith at h
+  dsimp only at h
+  rcases Bool.and_eq_true_iff.mp h with ⟨hb12, hdisj⟩
+  rcases Bool.and_eq_true_iff.mp hb12 with ⟨hbTgt, hbExit⟩
+  intro u hp0u hnotUni hpuTgt ex hex hpAvoid
+  have huReach0 : reach0.contains u = true := mem_forwardSuperset_of_pathAvoiding hfwd0 hp0u
+  have huTgt := mem_backwardSuperset_of_pathAvoiding hbTgt hpuTgt (List.Mem.head _)
+  have huExit := mem_backwardSuperset_of_pathAvoiding hbExit hpAvoid hex
+  have huCheck := List.all_eq_true.mp hdisj u (List.contains_iff_mem.mp huReach0)
+  rw [hnotUni, huTgt, huExit] at huCheck
+  contradiction
+
+/-- Checker for `RegisterMmaConvergent` at block `b`. -/
+def checkRegisterMmaAt (cfg revCfg : ControlFlowCfg) (reach0 : List Nat) (b : Nat) : Bool :=
+  decide (cfg.blockDimX * cfg.blockDimY % 32 = 0) &&
+  decide (activeGuardAt cfg b = .tr) &&
+  !isCyclicBlockBool cfg b &&
+  checkNoLaneSkipsWith cfg revCfg reach0 (exitBlocks cfg) b &&
+  ((laneMayStopBlocks cfg).all fun v => decide (v = b) || certifyUnreachable cfg [] v b) &&
+  !laneMayStopBeforeMma (cfg.blockAt b).ops &&
+  ((cfg.blockAt b).ops.all fun | .registerMma selectorsOk => selectorsOk | _ => true)
+
+/-- Soundness of `checkRegisterMmaAt`. -/
+theorem registerMmaConvergent_of_check {cfg revCfg : ControlFlowCfg} {reach0 : List Nat} {b : Nat}
+    (hfwd0 : validForwardSuperset cfg reach0 = true)
+    (h : checkRegisterMmaAt cfg revCfg reach0 b = true) :
+    RegisterMmaConvergent cfg b := by
+  unfold checkRegisterMmaAt at h
+  rcases Bool.and_eq_true_iff.mp h with ⟨h123456, hsel⟩
+  rcases Bool.and_eq_true_iff.mp h123456 with ⟨h12345, hown⟩
+  rcases Bool.and_eq_true_iff.mp h12345 with ⟨h1234, hstop⟩
+  rcases Bool.and_eq_true_iff.mp h1234 with ⟨h123, hskip⟩
+  rcases Bool.and_eq_true_iff.mp h123 with ⟨h12, hcyc⟩
+  rcases Bool.and_eq_true_iff.mp h12 with ⟨hdim, hguard⟩
+  refine ⟨of_decide_eq_true hdim, of_decide_eq_true hguard, by simpa using hcyc,
+    noLaneSkips_of_checkWith hfwd0 hskip, ?_, by simpa using hown, hsel⟩
+  intro v hv hne
+  rcases Bool.or_eq_true_iff.mp (List.all_eq_true.mp hstop v hv) with heq | hcert
+  · exact False.elim (hne (of_decide_eq_true heq))
+  · exact not_pathAvoiding_of_certify hcert
+
 /-- Check `UniformBarriers cfg` against a precomputed `inv : StateMap` in `O(blocks)` time. -/
 def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
   let revCfg := reverseCfg cfg
@@ -494,6 +550,7 @@ def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
     (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY) &&
   ((exposedPdlDepBlocks cfg).all fun pBlk =>
     certifyUnreachable cfg (pdlDominatorsFor cfg pBlk) 0 pBlk) &&
+  ((registerMmaBlocks cfg).all fun mBlk => checkRegisterMmaAt cfg revCfg reach0 mBlk) &&
   validMbarArrivalCounts cfg &&
   (!((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) ||
     (validStateMap false cfg inv && checkLoopBackpressure cfg))
@@ -505,7 +562,8 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
   unfold checkUniformBarriersWith at hcheck
   dsimp only at hcheck
   rcases Bool.and_eq_true_iff.mp hcheck with ⟨h012345678, hasync⟩
-  rcases Bool.and_eq_true_iff.mp h012345678 with ⟨h01234567, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp h012345678 with ⟨h01234567m, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp h01234567m with ⟨h01234567, hmma⟩
   rcases Bool.and_eq_true_iff.mp h01234567 with ⟨h0123456, hpdl⟩
   rcases Bool.and_eq_true_iff.mp h0123456 with ⟨h012345, hwsync⟩
   rcases Bool.and_eq_true_iff.mp h012345 with ⟨h01234, hsinit⟩
@@ -515,7 +573,7 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
   rcases Bool.and_eq_true_iff.mp h01 with ⟨hcntFwd, hsync⟩
   rcases Bool.and_eq_true_iff.mp hcntFwd with ⟨hcnt, hfwd0⟩
   rcases Bool.and_eq_true_iff.mp hcyc with ⟨hhasHdr, hloops⟩
-  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, hmbarCnt, ?_⟩
+  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, hmbarCnt, ?_⟩
   · intro b hb
     have hb_ok := List.all_eq_true.mp hsync b hb
     rcases Bool.and_eq_true_iff.mp hb_ok with ⟨htr, hacyc⟩
@@ -553,6 +611,8 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     exact Bool.and_eq_true_iff.mp (List.all_eq_true.mp hwsync wBlk hwBlk)
   · intro pBlk hpBlk
     exact not_pathAvoiding_of_certify (List.all_eq_true.mp hpdl pBlk hpBlk)
+  · intro mBlk hmBlk
+    exact registerMmaConvergent_of_check hfwd0 (List.all_eq_true.mp hmma mBlk hmBlk)
   · intro ⟨hbarsOrS2g, hnotmem⟩
     have hor : (decide (0 < cfg.numBarriers) || hasTmaS2G cfg) = true := by
       rcases hbarsOrS2g with hbars | hs2g

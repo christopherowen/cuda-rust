@@ -266,6 +266,7 @@ pub(crate) fn validate_routed_verify_attrs(
         let args = attr.parse_args::<VerifyArgs>()?;
         markers.extend(build_verify_marker_stmts(&args, &params, &shared_statics)?);
         rewrite_verified_shared_accesses(&args, &shared_statics, body_stmts);
+        unlock_register_mma_calls(&args, body_stmts);
     }
     Ok(markers)
 }
@@ -279,6 +280,7 @@ fn resolve_and_inject_verify_markers(
     let shared_statics = collect_shared_array_statics(&input.block.stmts);
     let stmts = build_verify_marker_stmts(args, params, &shared_statics)?;
     rewrite_verified_shared_accesses(args, &shared_statics, &mut input.block.stmts);
+    unlock_register_mma_calls(args, &mut input.block.stmts);
     for (idx, stmt) in stmts.into_iter().enumerate() {
         input.block.stmts.insert(idx, stmt);
     }
@@ -862,6 +864,83 @@ fn rewrite_verified_shared_accesses(
     }
 }
 
+/// AST visitor that lets the kernel body call the register `mma` intrinsics of `cuda_device::wmma`
+/// without a hand-written `unsafe`, because `uniform_barriers` proves what they require of the warp
+/// (`RegisterMmaConvergent` in `oxide-proofs-preview/CudaOxide/Contracts/ControlFlow.lean`).
+///
+/// It stays out of nested items, closures, and async blocks. Their bodies can compile to functions
+/// of their own, which the proof of this kernel does not cover, so a call there still needs `unsafe`.
+struct RegisterMmaRewriter;
+
+/// Return the function name when `expr` calls something named like a register `mma` intrinsic
+/// (`mma_m16n8k...` or `mma_m8n8k...`). The name alone proves nothing; the rewrite checks identity.
+fn register_mma_call_name(expr: &Expr) -> Option<Ident> {
+    let Expr::Call(call) = peel_group(expr) else {
+        return None;
+    };
+    let Expr::Path(path) = peel_group(&call.func) else {
+        return None;
+    };
+    let name = &path.path.segments.last()?.ident;
+    let text = name.to_string();
+    (text.starts_with("mma_m16n8k") || text.starts_with("mma_m8n8k")).then(|| name.clone())
+}
+
+impl VisitMut for RegisterMmaRewriter {
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        // An `unsafe` here was written by this macro and already covers what is inside it.
+        if matches!(expr, Expr::Unsafe(_) | Expr::Closure(_) | Expr::Async(_)) {
+            return;
+        }
+        visit_mut::visit_expr_mut(self, expr);
+        let Some(name) = register_mma_call_name(expr) else {
+            return;
+        };
+        let Expr::Call(call) = peel_group(expr) else {
+            return;
+        };
+        let func = &call.func;
+        let args = &call.args;
+        let arg_ids: Vec<Ident> = (0..args.len())
+            .map(|idx| {
+                Ident::new(
+                    &format!("__cuda_verify_arg_{idx}"),
+                    proc_macro2::Span::call_site(),
+                )
+            })
+            .collect();
+        let arg_values = args.iter();
+        // Each function has a type of its own, so `same_item` compiles only when the callee is the
+        // intrinsic itself and not another `unsafe fn` with the same name.
+        *expr = parse_quote! {
+            {
+                const _: fn() = || {
+                    fn same_item<T>(_: T, _: T) {}
+                    same_item(::cuda_device::wmma::#name, #func);
+                };
+                #(let #arg_ids = #arg_values;)*
+                unsafe { (#func)(#(#arg_ids),*) }
+            }
+        };
+    }
+
+    fn visit_item_mut(&mut self, _item: &mut Item) {
+        // A nested item is not part of this kernel's MIR.
+    }
+}
+
+/// Let the kernel call register `mma` intrinsics when `uniform_barriers` is on `#[verify(...)]`.
+///
+/// `lean-exporter` rejects a register `mma` without that clause, so the call is never left unproved.
+fn unlock_register_mma_calls(args: &VerifyArgs, stmts: &mut [Stmt]) {
+    if args.uniform_barriers.is_none() {
+        return;
+    }
+    for stmt in stmts {
+        RegisterMmaRewriter.visit_stmt_mut(stmt);
+    }
+}
+
 /// Collect in-body `static mut NAME: Barrier` declarations for verified `mbarrier` scoping.
 fn collect_barrier_statics(stmts: &[Stmt]) -> Vec<Ident> {
     let mut names = Vec::new();
@@ -1397,6 +1476,42 @@ mod tests {
                 (REQ_STEP_SCALAR, 3),
                 (REQ_STEP_CMP, 0),
             ]
+        );
+    }
+
+    #[test]
+    fn verify_unlocks_register_mma_only_in_the_kernel_body_and_with_uniform_barriers() {
+        let kernel: ItemFn = parse_quote! {
+            pub fn tile(a: &[u32]) {
+                let sum = wmma::mma_m16n8k16_f32_f16(c, x, y);
+                let later = || wmma::mma_m16n8k16_f32_f16(c, x, y);
+                fn nested() { wmma::mma_m8n8k4_f64(c, x, y); }
+                other::mma_like(c, x, y);
+            }
+        };
+        let rewritten = |clauses: &str| {
+            let args: VerifyArgs = syn::parse_str(clauses).unwrap();
+            let mut kernel = kernel.clone();
+            unlock_register_mma_calls(&args, &mut kernel.block.stmts);
+            quote!(#kernel).to_string()
+        };
+
+        // Without `uniform_barriers` nothing checks the warp, so the call keeps needing `unsafe`.
+        assert_eq!(rewritten("no_oob_idx(a)").matches("unsafe").count(), 0);
+
+        // With it, only the call that is in this kernel's own MIR is unlocked, and the callee must
+        // be the intrinsic itself.
+        let unlocked = rewritten("uniform_barriers");
+        assert_eq!(unlocked.matches("unsafe").count(), 1, "{unlocked}");
+        assert!(
+            unlocked.contains(
+                "same_item (:: cuda_device :: wmma :: mma_m16n8k16_f32_f16 , wmma :: mma_m16n8k16_f32_f16)"
+            ),
+            "{unlocked}"
+        );
+        assert!(
+            unlocked.contains("| | wmma :: mma_m16n8k16_f32_f16 (c , x , y)"),
+            "{unlocked}"
         );
     }
 }
