@@ -35,6 +35,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 
 static TEMP_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -213,7 +215,12 @@ impl PtxasTool {
     fn command(&self) -> Command {
         #[cfg(target_os = "linux")]
         if self.execute_from_fd {
-            return Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+            let mut command = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+            // ptxas writes the name it was started with into the cubin. Without
+            // this that is the number of the descriptor, and two builds of the
+            // same PTX can differ.
+            command.arg0(&self.path);
+            return command;
         }
 
         Command::new(&self.path)
@@ -817,6 +824,21 @@ mod live_tests {
                 .any(|bytes| bytes == b"kernel")
         );
         assert!(report.info_log.is_some());
+    }
+
+    /// Both assemblers hold their own descriptor of the same `ptxas`.
+    #[test]
+    #[ignore = "requires discoverable CUDA Toolkit ptxas"]
+    fn live_assembly_gives_the_same_bytes_again() {
+        let options = FinalizationOptions::new("sm_80".parse().unwrap());
+        let assemblers = [
+            PtxAssembler::discover().unwrap(),
+            PtxAssembler::discover().unwrap(),
+        ];
+        let [first, second] = assemblers
+            .each_ref()
+            .map(|assembler| assembler.assemble_ptx(NamedInput::new("kernel.ptx", PTX), &options));
+        assert!(first.unwrap() == second.unwrap());
     }
 
     #[test]
