@@ -45,6 +45,8 @@ pub(crate) const VERIFICATION_METADATA_MARKERS: &[&str] = &[
     "cuda_device::thread::__verify_no_oob_idx_config",
     "cuda_device::__verify_disjoint_writes_config",
     "cuda_device::thread::__verify_disjoint_writes_config",
+    "cuda_device::__verify_phase_disjoint_writes_config",
+    "cuda_device::thread::__verify_phase_disjoint_writes_config",
     "cuda_device::__verify_writes_all_elems_config",
     "cuda_device::thread::__verify_writes_all_elems_config",
     "cuda_device::__verify_no_oob_shared_config",
@@ -72,6 +74,10 @@ pub(crate) fn verification_marker_leaf(path: &str) -> Option<&'static str> {
         "cuda_device::__verify_disjoint_writes_config"
         | "cuda_device::thread::__verify_disjoint_writes_config" => {
             "__verify_disjoint_writes_config"
+        }
+        "cuda_device::__verify_phase_disjoint_writes_config"
+        | "cuda_device::thread::__verify_phase_disjoint_writes_config" => {
+            "__verify_phase_disjoint_writes_config"
         }
         "cuda_device::__verify_writes_all_elems_config"
         | "cuda_device::thread::__verify_writes_all_elems_config" => {
@@ -107,6 +113,8 @@ struct DetectedVerificationMetadata {
     no_oob_idx: Vec<usize>,
     /// Parameter indices requested in `#[verify(disjoint_writes(...))]`.
     disjoint_writes: Vec<usize>,
+    /// Parameter indices requested in `#[verify(phase_disjoint_writes(...))]`.
+    phase_disjoint_writes: Vec<usize>,
     /// Parameter indices requested in `#[verify(writes_all_elems(...))]`.
     writes_all_elems: Vec<usize>,
     /// Static `SharedArray` indices requested in `#[verify(no_oob_idx(...))]`.
@@ -126,6 +134,7 @@ impl DetectedVerificationMetadata {
     fn has_verify_obligations(&self) -> bool {
         !self.no_oob_idx.is_empty()
             || !self.disjoint_writes.is_empty()
+            || !self.phase_disjoint_writes.is_empty()
             || !self.writes_all_elems.is_empty()
             || !self.no_oob_shared.is_empty()
             || !self.no_data_race.is_empty()
@@ -292,6 +301,12 @@ fn detect_verification_metadata(
             {
                 meta.disjoint_writes.push(param);
             }
+        } else if (fn_name == "__verify_phase_disjoint_writes_config"
+            || fn_name.ends_with("::__verify_phase_disjoint_writes_config"))
+            && let Some(param) = args.0.first().and_then(read_const_usize_arg)
+            && !meta.phase_disjoint_writes.contains(&param)
+        {
+            meta.phase_disjoint_writes.push(param);
         } else if (fn_name == "__verify_writes_all_elems_config"
             || fn_name.ends_with("::__verify_writes_all_elems_config"))
             && let Some(param) = args.0.first().and_then(read_const_usize_arg)
@@ -364,11 +379,24 @@ pub(crate) fn attach_verification_attributes(
             .attributes
             .set(key, StringAttr::new(formatted));
     }
+    // Another lane may write such a slice between two barriers, so it isn't
+    // `noalias`: LLVM would replace a read after a barrier by the value of one
+    // before it. This holds whether or not the proof runs.
+    for &param in &verification_meta.phase_disjoint_writes {
+        if let Some(mut validity) = mir_func_op.reference_param_validity(ctx, param) {
+            validity.no_alias = false;
+            mir_func_op.set_reference_param_validity(ctx, param, validity);
+        }
+    }
     if verification_meta.has_verify_obligations() {
         let mut op_mut = mir_func_op.get_operation().deref_mut(ctx);
         for (attr_name, indices) in [
             ("verify_no_oob_idx", &verification_meta.no_oob_idx),
             ("verify_disjoint_writes", &verification_meta.disjoint_writes),
+            (
+                "verify_phase_disjoint_writes",
+                &verification_meta.phase_disjoint_writes,
+            ),
             (
                 "verify_writes_all_elems",
                 &verification_meta.writes_all_elems,

@@ -197,6 +197,8 @@ pub struct KernelVerificationSpec {
     pub no_oob_idx: Vec<usize>,
     /// Parameter indices requested in `#[verify(disjoint_writes(...))]`.
     pub disjoint_writes: Vec<usize>,
+    /// Parameter indices requested in `#[verify(phase_disjoint_writes(...))]`.
+    pub phase_disjoint_writes: Vec<usize>,
     /// Parameter indices requested in `#[verify(writes_all_elems(...))]`.
     pub writes_all_elems: Vec<usize>,
     /// Static `SharedArray` indices requested in `#[verify(no_oob_idx(...))]`.
@@ -219,6 +221,7 @@ pub fn has_verification_attributes(ctx: &Context, function: Ptr<Operation>) -> b
             key.to_string().as_str(),
             "verify_no_oob_idx"
                 | "verify_disjoint_writes"
+                | "verify_phase_disjoint_writes"
                 | "verify_writes_all_elems"
                 | "verify_no_oob_shared"
                 | "verify_no_data_race"
@@ -705,6 +708,10 @@ pub(crate) fn parse_kernel_verification_spec(
         Some(raw) => parse_param_list(&raw, arity, "verify_disjoint_writes")?,
         None => Vec::new(),
     };
+    let phase_disjoint_writes = match get_string_attr(attrs, "verify_phase_disjoint_writes") {
+        Some(raw) => parse_param_list(&raw, arity, "verify_phase_disjoint_writes")?,
+        None => Vec::new(),
+    };
     let writes_all_elems = match get_string_attr(attrs, "verify_writes_all_elems") {
         Some(raw) => parse_param_list(&raw, arity, "verify_writes_all_elems")?,
         None => Vec::new(),
@@ -741,6 +748,13 @@ pub(crate) fn parse_kernel_verification_spec(
         ));
     }
 
+    if !phase_disjoint_writes.is_empty() && !uniform_barriers {
+        return Err(reject(
+            "kernel contract",
+            "`phase_disjoint_writes` requires `uniform_barriers`",
+        ));
+    }
+
     let u32_coordinates =
         get_string_attr(attrs, "launch_contract_u32_coords").as_deref() == Some("true");
     let is_phased_shared = !no_oob_shared.is_empty()
@@ -755,12 +769,14 @@ pub(crate) fn parse_kernel_verification_spec(
         if let Some(slice) = ty_ref.downcast_ref::<MirSliceType>() {
             if slice.is_mutable() {
                 if !no_oob_idx.contains(&idx)
-                    || (!disjoint_writes.contains(&idx) && !no_global_race.contains(&idx))
+                    || (!disjoint_writes.contains(&idx)
+                        && !phase_disjoint_writes.contains(&idx)
+                        && !no_global_race.contains(&idx))
                 {
                     return Err(reject(
                         "kernel contract",
                         format!(
-                            "mutable slice parameter {idx} (`&mut [T]`) requires both `no_oob_idx` and `disjoint_writes` (or `no_data_race`)"
+                            "mutable slice parameter {idx} (`&mut [T]`) requires both `no_oob_idx` and `disjoint_writes` (or `phase_disjoint_writes`, or `no_data_race`)"
                         ),
                     ));
                 }
@@ -780,6 +796,7 @@ pub(crate) fn parse_kernel_verification_spec(
 
     for &param in disjoint_writes
         .iter()
+        .chain(phase_disjoint_writes.iter())
         .chain(writes_all_elems.iter())
         .chain(no_global_race.iter())
     {
@@ -803,6 +820,7 @@ pub(crate) fn parse_kernel_verification_spec(
             requires,
             no_oob_idx,
             disjoint_writes,
+            phase_disjoint_writes,
             writes_all_elems,
             no_oob_shared,
             no_data_race,

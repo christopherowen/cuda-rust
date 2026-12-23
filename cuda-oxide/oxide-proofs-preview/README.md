@@ -80,6 +80,7 @@ What is a **Verification Condition (`VC`)**? It is the plain `Nat` inequality ex
 | `no_oob_idx(slice)`          | `Program.MirNoOobGlobal`                      | `Program.vcNoOobGlobal_of_table` + `mir_vc`    |
 | `no_oob_idx(SMEM)`           | `Program.MirNoOobShared`                      | `Program.vcNoOobShared_of_table` + `mir_vc`    |
 | `disjoint_writes(slice)`     | `Program.MirDisjointWrites`                   | `Program.vcDisjointWrites_of_table` + `mir_vc` |
+| `phase_disjoint_writes(slice)` | `Program.MirPhaseDisjointWrites`            | `Program.vcPhaseDisjointWrites_of_table` + `mir_vc` |
 | `no_data_race(SMEM)`         | `Program.MirNoSharedRace`                     | `Program.vcNoSharedRace_of_table` + `mir_vc`   |
 | `writes_all_elems(slice)`    | `Program.MirWritesAllElems`                   | `Program.vcWritesAllElems` + `mir_vc`          |
 | `uniform_barriers`           | `ControlFlow.UniformBarriers`                 | `ControlFlow.uniform_barriers_of_stateMap`     |

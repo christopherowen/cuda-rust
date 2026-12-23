@@ -1809,6 +1809,93 @@ fn verifies_plain_mut_slice_and_rejects_unverified_wraparound_and_cross_thread_r
         .expect_err("Lean 4 must reject cross-thread c[idx + 1] read + c[idx] write race");
 }
 
+/// `phase_disjoint_writes` takes a block that rotates its part of a slice in place, reading in one
+/// phase and writing in the next. It refuses the kernel without the barrier, with a read from the
+/// next block, and with two writers of a slot in different phases. `disjoint_writes` still refuses
+/// the kernel, since it gives a barrier no credit.
+#[test]
+fn verifies_barrier_separated_in_place_updates_and_rejects_unordered_ones() {
+    let rotate = r#"mir.func @rotate: builtin.function <(mir.slice <builtin.fp32 ,mutable:true,kind:UniqueRef>) -> ()>
+  [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <256: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0", verify_phase_disjoint_writes: builtin.string "0", verify_uniform_barriers: builtin.string "true"]
+{
+  ^entry(c: mir.slice <builtin.fp32 ,mutable:true,kind:UniqueRef>):
+    bx32 = nvvm.read_ptx_sreg_ctaid_x () [] []: <() -> (builtin.integer ui32)>;
+    tx32 = nvvm.read_ptx_sreg_tid_x () [] []: <() -> (builtin.integer ui32)>;
+    bx = mir.cast (bx32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    tx = mir.cast (tx32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    one = mir.constant () [] [value: builtin.integer <1: ui64>]: <() -> (builtin.integer ui64)>;
+    width = mir.constant () [] [value: builtin.integer <256: ui64>]: <() -> (builtin.integer ui64)>;
+    room = mir.constant () [] [value: builtin.integer <512: ui64>]: <() -> (builtin.integer ui64)>;
+    base = mir.mul (bx, width) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    after = mir.add (tx, one) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    next = mir.rem (after, width) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    from = mir.add (base, next) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    to = mir.add (base, tx) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    past = mir.add (base, room) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    c_len = mir.extract_field (c) [] [index: mir.field_index 1]: <(mir.slice <builtin.fp32 ,mutable:true,kind:UniqueRef>) -> (builtin.integer ui64)>;
+    fits = mir.lt (past, c_len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+    mir.cond_br (fits) [^active, ^exit] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+  ^active():
+    c_ptr = mir.extract_field (c) [] [index: mir.field_index 0]: <(mir.slice <builtin.fp32 ,mutable:true,kind:UniqueRef>) -> (mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>)>;
+    from_ptr = mir.ptr_offset (c_ptr, from) [] []: <(mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>, builtin.integer ui64) -> (mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>)>;
+    value = mir.load (from_ptr) [] []: <(mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>) -> (builtin.fp32)>;
+    nvvm.barrier0 () [] []: <() -> ()>;
+    to_ptr = mir.ptr_offset (c_ptr, to) [] []: <(mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>, builtin.integer ui64) -> (mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>)>;
+    mir.store (to_ptr, value) [] []: <(mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>, builtin.fp32) -> ()>;
+    mir.goto () [^exit] []: <() -> ()>
+
+  ^exit():
+    mir.return () [] []: <() -> ()>
+}"#;
+    let edited = |from: &str, to: &str| {
+        let edited = rotate.replacen(from, to, 1);
+        assert_ne!(edited, rotate, "`{from}` is not in the kernel");
+        edited
+    };
+
+    let err = export_named_source(
+        &edited(", verify_uniform_barriers: builtin.string \"true\"", ""),
+        "rotate",
+    )
+    .expect_err("a phase means nothing without uniform_barriers");
+    assert!(
+        err.to_string()
+            .contains("`phase_disjoint_writes` requires `uniform_barriers`"),
+        "unexpected error: {err}"
+    );
+
+    let accepted = export_named_source(rotate, "rotate").expect("exports the kernel");
+    assert!(
+        accepted.contains("CudaOxide.Contracts.Program.MirPhaseDisjointWrites mirFunc 0"),
+        "{accepted}"
+    );
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+    lean_exporter::runner::check_generated_lean(&accepted, &lean_dir)
+        .expect("Lean proves a read before the barrier and a write after it");
+
+    let barrier = "    nvvm.barrier0 () [] []: <() -> ()>;\n";
+    let store = "    mir.store (to_ptr, value) [] []: <(mir.ptr <builtin.fp32 ,mutable:true,addrspace:0,kind:UniqueRef>, builtin.fp32) -> ()>;\n";
+    let twice = store.replace("to_ptr", "from_ptr");
+    for (wrong, why) in [
+        (edited("verify_phase_disjoint_writes", "verify_disjoint_writes"), "disjoint_writes looks at no barrier"),
+        (edited(barrier, ""), "nothing orders the read and the write"),
+        (
+            edited("from = mir.add (base, next)", "from = mir.add (base, after)"),
+            "the last thread reads from the next block",
+        ),
+        (
+            edited(store, &format!("{store}{barrier}{twice}")),
+            "two threads write a slot, though in different phases",
+        ),
+    ] {
+        let lean = export_named_source(&wrong, "rotate").expect("exports the kernel");
+        lean_exporter::runner::check_generated_lean(&lean, &lean_dir).expect_err(why);
+    }
+}
+
 /// Verify that `mir.checked_add`, `mir.checked_sub`, and `mir.checked_mul` on a
 /// slice-loaded `u32` keep their overflow arm reachable in Lean 4 (`add`/`mul` fail
 /// bounds and disjointness; `sub(1)` overflows at `x = 0` and fails `MirDisjointWrites`),

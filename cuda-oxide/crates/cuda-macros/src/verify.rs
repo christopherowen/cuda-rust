@@ -149,6 +149,8 @@ pub(crate) struct VerifyArgs {
     pub(crate) no_oob_idx: Vec<Ident>,
     /// Targets of `disjoint_writes(...)` (writable slice parameters).
     pub(crate) disjoint_writes: Vec<Ident>,
+    /// Targets of `phase_disjoint_writes(...)` (writable slice parameters).
+    pub(crate) phase_disjoint_writes: Vec<Ident>,
     /// Targets of `writes_all_elems(...)` (writable slice parameters).
     pub(crate) writes_all_elems: Vec<Ident>,
     /// Targets of `no_data_race(...)` / `no_data_races(...)` (`SharedArray` statics or writable slices).
@@ -164,7 +166,7 @@ impl Parse for VerifyArgs {
         if input.is_empty() {
             return Err(syn::Error::new(
                 input.span(),
-                "verify requires at least one obligation: `no_oob_idx(...)`, `disjoint_writes(...)`, `writes_all_elems(...)`, `no_data_race(...)`, `uniform_barriers`, or `tmem_lifecycle`",
+                "verify requires at least one obligation: `no_oob_idx(...)`, `disjoint_writes(...)`, `phase_disjoint_writes(...)`, `writes_all_elems(...)`, `no_data_race(...)`, `uniform_barriers`, or `tmem_lifecycle`",
             ));
         }
         let mut args = VerifyArgs::default();
@@ -203,13 +205,14 @@ impl Parse for VerifyArgs {
             match clause.to_string().as_str() {
                 "no_oob_idx" => args.no_oob_idx.extend(params),
                 "disjoint_writes" => args.disjoint_writes.extend(params),
+                "phase_disjoint_writes" => args.phase_disjoint_writes.extend(params),
                 "writes_all_elems" => args.writes_all_elems.extend(params),
                 "no_data_race" | "no_data_races" => args.no_data_race.extend(params),
                 _ => {
                     return Err(syn::Error::new(
                         clause.span(),
                         format!(
-                            "unknown #[verify] obligation `{clause}`; expected `no_oob_idx`, `disjoint_writes`, `writes_all_elems`, `no_data_race`, `uniform_barriers`, or `tmem_lifecycle`"
+                            "unknown #[verify] obligation `{clause}`; expected `no_oob_idx`, `disjoint_writes`, `phase_disjoint_writes`, `writes_all_elems`, `no_data_race`, `uniform_barriers`, or `tmem_lifecycle`"
                         ),
                     ));
                 }
@@ -1031,7 +1034,8 @@ fn is_shared_array_type(ty: &Type) -> bool {
 }
 
 /// Ensure every `&mut [T]` parameter on a contracted/verified kernel is covered by
-/// both `no_oob_idx(param)` and `disjoint_writes(param)` (or `no_data_race(param)`).
+/// both `no_oob_idx(param)` and `disjoint_writes(param)` (or `phase_disjoint_writes(param)`,
+/// or `no_data_race(param)`).
 pub(crate) fn validate_mutable_slice_verify_coverage(
     verify_args: Option<&VerifyArgs>,
     params: &[CudaModuleParam],
@@ -1045,6 +1049,10 @@ pub(crate) fn validate_mutable_slice_verify_coverage(
         };
         let has_no_oob = args.no_oob_idx.iter().any(|id| id == &param.name);
         let has_disjoint = args.disjoint_writes.iter().any(|id| id == &param.name)
+            || args
+                .phase_disjoint_writes
+                .iter()
+                .any(|id| id == &param.name)
             || args.no_data_race.iter().any(|id| id == &param.name);
         if !has_no_oob || !has_disjoint {
             return Err(syn::Error::new(
@@ -1106,6 +1114,18 @@ fn build_verify_marker_stmts(
         let index = resolve_verify_slice_param(ident, params, true, "disjoint_writes")?;
         stmts.push(parse_quote! {
             ::cuda_device::thread::__verify_disjoint_writes_config::<#index>();
+        });
+    }
+    for ident in &args.phase_disjoint_writes {
+        let index = resolve_verify_slice_param(ident, params, true, "phase_disjoint_writes")?;
+        if args.uniform_barriers.is_none() {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!("`phase_disjoint_writes({ident})` requires `uniform_barriers`"),
+            ));
+        }
+        stmts.push(parse_quote! {
+            ::cuda_device::thread::__verify_phase_disjoint_writes_config::<#index>();
         });
     }
     for ident in &args.writes_all_elems {
@@ -1229,6 +1249,22 @@ mod tests {
                 .to_string()
                 .contains("`uniform_barriers` takes no arguments")
         );
+
+        // `phase_disjoint_writes(ring)` covers a `&mut [T]`, but only next to `uniform_barriers`.
+        let func: ItemFn = parse_quote! {
+            pub fn shift(ring: &mut [f32]) {}
+        };
+        let ring = standalone_requires_params(&func).expect("params");
+        let phased = |clauses: &str| {
+            let args: VerifyArgs = syn::parse_str(clauses).unwrap();
+            build_verify_marker_stmts(&args, &ring, &[]).map(|stmts| stmts.len())
+        };
+        assert_eq!(
+            phased("no_oob_idx(ring), phase_disjoint_writes(ring), uniform_barriers").unwrap(),
+            3
+        );
+        let err = phased("no_oob_idx(ring), phase_disjoint_writes(ring)").unwrap_err();
+        assert!(err.to_string().contains("requires `uniform_barriers`"));
 
         // `no_oob_idx(TILE_A)` and `no_data_race(TILE_A)` on in-body SharedArray statics succeed.
         let tiled_fn: ItemFn = parse_quote! {

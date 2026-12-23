@@ -600,6 +600,68 @@ theorem vcDisjointWrites_of_table {f : MirFunc} {tbl : List SymBlockInv}
   obtain ⟨hbx, hby, htx, hty⟩ := symPairRaceOblig_sound hk1 hd1 hk2 hd2 hp heqIdx -- Step 6: Deduce all 4 coordinates match
   cases t₁; cases t₂; simp_all                              -- Step 7: Conclude `t₁ = t₂`
 
+/-- True when a block barrier separates `s1` and `s2` and exactly one of them writes. -/
+def symPhaseOrdered (s1 s2 : SymMemEvent) : Bool :=
+  s1.isWrite != s2.isWrite && s1.phaseSpec.disjoint s2.phaseSpec
+
+/-- Bridge theorem for `MirPhaseDisjointWrites`: the pairs of `vcDisjointWrites_of_table`, where a pair
+    that a barrier orders inside a block only has to show that both accesses come from one block. -/
+theorem vcPhaseDisjointWrites_of_table {f : MirFunc} {tbl : List SymBlockInv}
+    {memEvs : List SymMemEvent} {paramId : Nat}
+    {pairs : List (SymMemEvent × SymMemEvent × Bool)}
+    (hunif : UniformBarriers f)
+    (hvalid : validSymFunc f tbl = true)
+    (hmem : collectSymMemEvents f tbl = memEvs)
+    (hpairs : (let sevs := memEvs.filter fun s => s.space == .global && s.bufId == paramId
+               ((sevs.flatMap fun s1 => sevs.map fun s2 => (s1, s2)).filter fun p =>
+                 p.1.isWrite || p.2.isWrite).map fun p => (p.1, p.2, symPhaseOrdered p.1 p.2)) = pairs)
+    (hvc : ∀ env : InputEnv, ∀ t₁ t₂ : ThreadCtx, ∀ h₁ h₂ : Nat → Nat, -- For ANY two threads `t₁, t₂` and loop states `h₁, h₂`:
+      f.validInput env → f.validThread t₁ → f.validThread t₂ →
+      pairs.foldr (fun p acc =>
+        (p.1.pathCond.holds env t₁ h₁ →                                -- IF both events' path conditions hold
+         p.2.1.pathCond.holds env t₂ h₂ →                              -- AND their global element indices collide,
+         symPairRaceOblig p.1 p.2.1
+           ((p.1.indexOpt.getD (.const 0)).eval env t₁ h₁)
+           ((p.2.1.indexOpt.getD (.const 0)).eval env t₂ h₂)
+           (match p.2.2 with
+            | true => t₁.bx = t₂.bx ∧ t₁.by_ = t₂.by_                  -- THEN a pair ordered by a barrier shares a block,
+            | false =>                                                 -- while every other pair is one thread.
+                t₁.bx = t₂.bx ∧ t₁.by_ = t₂.by_ ∧ t₁.tx = t₂.tx ∧ t₁.ty = t₂.ty)) ∧ acc) True) :
+    MirPhaseDisjointWrites f paramId := by
+  refine ⟨hunif, ?_⟩                                        -- Supply `UniformBarriers f` for phase alignment
+  intro env t₁ t₂ ev₁ ev₂ hIn hT1 hT2 hem1 hem2 hsp1 hsp2 hb1 hb2 hw hph hidx -- Step 1: Pick two colliding threads
+  obtain ⟨h₁, s1, hs1, i1, k1, hk1, hd1, hw1, hssp1, hsbid1, _, _, ho1, hi1, hpc1, hps1, _⟩ :=
+    emitsEvent_mem_collect hvalid hIn hT1 hem1              -- Step 2a: Map `ev₁` to symbolic event `s1`
+  obtain ⟨h₂, s2, hs2, i2, k2, hk2, hd2, hw2, hssp2, hsbid2, _, _, ho2, hi2, hpc2, hps2, _⟩ :=
+    emitsEvent_mem_collect hvalid hIn hT2 hem2              -- Step 2b: Map `ev₂` to symbolic event `s2`
+  rw [hmem] at hs1 hs2
+  have hm1 : s1 ∈ memEvs.filter (fun s => s.space == .global && s.bufId == paramId) := by
+    rw [List.mem_filter]; exact ⟨hs1, by simp [hssp1, hsp1, hsbid1, hb1]⟩
+  have hm2 : s2 ∈ memEvs.filter (fun s => s.space == .global && s.bufId == paramId) := by
+    rw [List.mem_filter]; exact ⟨hs2, by simp [hssp2, hsp2, hsbid2, hb2]⟩
+  have hpair : (s1, s2, symPhaseOrdered s1 s2) ∈ pairs := by -- Step 3: Show the pair is listed since one is a write
+    rw [← hpairs, List.mem_map]
+    refine ⟨(s1, s2), List.mem_filter.mpr
+      ⟨List.mem_flatMap.mpr ⟨s1, hm1, List.mem_map.mpr ⟨s2, hm2, rfl⟩⟩, ?_⟩, rfl⟩
+    dsimp only; rw [hw1, hw2]; rcases hw with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  have hp := foldr_and_of_mem _ (foldr_holds2_to_eval pairs (hvc env t₁ t₂ h₁ h₂ hIn hT1 hT2))
+    (s1, s2, symPhaseOrdered s1 s2) hpair hpc1 hpc2         -- Step 4: Extract VC for `(s1, s2)`
+  rw [ho1, ho2] at hp; dsimp only [Option.getD] at hp
+  have heqIdx : (i1.eval env t₁ h₁ + k1) / s1.elemDiv = (i2.eval env t₂ h₂ + k2) / s2.elemDiv := by
+    rw [hi1, hi2, hidx]                                     -- Step 5: Rewrite `ev₁.index = ev₂.index` into symbolic form
+  have hres := symPairRaceOblig_sound hk1 hd1 hk2 hd2 hp heqIdx
+  cases hord : symPhaseOrdered s1 s2
+  · rw [hord] at hres                                       -- Step 6a: No barrier between them: all 4 coordinates match
+    obtain ⟨hbx, hby, htx, hty⟩ := hres
+    cases t₁; cases t₂; simp_all
+  · rw [hord] at hres                                       -- Step 6b: One block, but the barrier separates the phases
+    obtain ⟨hbx, hby⟩ := hres
+    unfold symPhaseOrdered at hord
+    rw [Bool.and_eq_true, bne_iff_ne, hw1, hw2] at hord
+    exact False.elim (phaseSpec_disjoint_sound hord.2 hps1 hps2 (hph hbx hby hord.1))
+
 /-- True when `s1` and `s2` are both atomic operations (`atomicScope.isSome`), which satisfies
     `morallyStrongAtomic` for any two threads in the same CTA (`t₁.bx = t₂.bx ∧ t₁.by_ = t₂.by_`). -/
 def symSharedAtomicOrdered (s1 s2 : SymMemEvent) : Bool :=

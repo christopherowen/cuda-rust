@@ -762,6 +762,8 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `no_data_race(TILE)`: no two CTA threads conflict on shared memory in one phase
 ///   (requires `uniform_barriers` on `SharedArray` statics)
 /// - `disjoint_writes(c)`: distinct launched threads never write the same slot
+/// - `phase_disjoint_writes(c)`: like `disjoint_writes(c)`, but a read and a write of one slot by two
+///   threads of one block may be in different phases (requires `uniform_barriers`)
 /// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
 /// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe, and all 32 lanes of
 ///   every warp execute each register `mma` with selectors that PTX defines, so the kernel calls

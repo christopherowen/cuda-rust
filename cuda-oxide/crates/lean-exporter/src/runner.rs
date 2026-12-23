@@ -467,6 +467,12 @@ fn summarize_lean_proof_failure(lean_source: &str, combined: &str) -> String {
                 push_unique(
                     "`disjoint_writes` failed: two distinct `(block, thread)` coordinates can write the same output index.",
                 );
+            } else if snippet.contains("verify_phase_disjoint_writes")
+                || snippet.contains("MirPhaseDisjointWrites")
+            {
+                push_unique(
+                    "`phase_disjoint_writes` failed: two threads can write the same index, or one reads what another writes without a `thread::sync_threads()` between them, or from another block.",
+                );
             } else if snippet.contains("verify_writes_all_elems")
                 || snippet.contains("MirWritesAllElems")
             {

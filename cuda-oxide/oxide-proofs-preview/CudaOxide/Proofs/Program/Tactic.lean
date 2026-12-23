@@ -148,6 +148,7 @@ def mirBindGoal (α : Type) [ToExpr α] : TacticM Unit := withMainContext do
 elab "mir_bind_nat"          : tactic => mirBindGoal Nat
 elab "mir_bind_events"       : tactic => mirBindGoal (List SymMemEvent)
 elab "mir_bind_pairs"        : tactic => mirBindGoal (List (SymMemEvent × SymMemEvent))
+elab "mir_bind_phase_pairs"  : tactic => mirBindGoal (List (SymMemEvent × SymMemEvent × Bool))
 elab "mir_bind_shared_pairs" : tactic => mirBindGoal (List (SymMemEvent × SymMemEvent × Bool × Option (SymInt × SymInt)))
 elab "mir_bind_asserts"      : tactic => mirBindGoal (List SymAssertEvent)
 elab "mir_bind_tmem"         : tactic => mirBindGoal (List SymTmemEvent)
@@ -1139,7 +1140,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
 elab "mir_solve_vc" : tactic => solveVcGoals 512 16 1
 
 /-- Primary proof tactic for `MirFunc` arithmetic obligations (`no_oob_idx`, `disjoint_writes`,
-    `no_data_race`, `MirAssertRedundant`). Unfolds `List.foldr` into per-event subgoals first
+    `phase_disjoint_writes`, `no_data_race`, `MirAssertRedundant`). Unfolds `List.foldr` into per-event subgoals first
     (avoiding monolithic `simp` congruence proofs across large event-pair lists), then unfolds
     symbolic evaluators into `Nat` arithmetic and closes every leaf with `omega`. -/
 macro "mir_vc" f:ident : tactic =>

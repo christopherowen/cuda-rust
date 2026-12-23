@@ -3222,6 +3222,8 @@ fn try_dispatch_intrinsic(
         | "cuda_device::thread::__verify_no_oob_idx_config"
         | "cuda_device::__verify_disjoint_writes_config"
         | "cuda_device::thread::__verify_disjoint_writes_config"
+        | "cuda_device::__verify_phase_disjoint_writes_config"
+        | "cuda_device::thread::__verify_phase_disjoint_writes_config"
         | "cuda_device::__verify_writes_all_elems_config"
         | "cuda_device::thread::__verify_writes_all_elems_config"
         | "cuda_device::__verify_no_oob_shared_config"

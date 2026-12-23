@@ -96,6 +96,12 @@ pub fn proved_obligation_descriptions(spec: &KernelVerificationSpec) -> Vec<Stri
             fmt_ids("param", &spec.disjoint_writes)
         ));
     }
+    if !spec.phase_disjoint_writes.is_empty() {
+        items.push(format!(
+            "phase_disjoint_writes({}) -> CudaOxide.Contracts.Program.MirPhaseDisjointWrites",
+            fmt_ids("param", &spec.phase_disjoint_writes)
+        ));
+    }
     if !spec.writes_all_elems.is_empty() {
         items.push(format!(
             "writes_all_elems({}) -> CudaOxide.Contracts.Program.MirWritesAllElems",
@@ -614,16 +620,27 @@ fn render_mir_program_module(
         );
         axiom_prints.push("#print axioms verify_uniform_barriers".to_string());
     }
+    // The phase-aware races use `UniformBarriers`: proved above, or by the other shard.
+    let (hdr, arg) = if include_cf {
+        ("", "verify_uniform_barriers")
+    } else {
+        (
+            " (hunif : CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc)",
+            "hunif",
+        )
+    };
+    for &p in &spec.phase_disjoint_writes {
+        let thm = format!("verify_phase_disjoint_writes_param{p}");
+        theorems.push(format!(
+            "theorem {thm}{hdr} :\n    \
+             CudaOxide.Contracts.Program.MirPhaseDisjointWrites mirFunc {p} := by\n  \
+             apply vcPhaseDisjointWrites_of_table {arg} mirFunc_valid mirEvents_eq (by mir_bind_phase_pairs)\n  \
+             mir_vc mirFunc"
+        ));
+        axiom_prints.push(format!("#print axioms {thm}"));
+    }
     for &sid in &spec.no_data_race {
         let thm = format!("verify_no_data_race_shared{sid}");
-        let (hdr, arg) = if include_cf {
-            ("", "verify_uniform_barriers")
-        } else {
-            (
-                " (hunif : CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc)",
-                "hunif",
-            )
-        };
         theorems.push(format!(
             "theorem {thm}{hdr} :\n    \
              CudaOxide.Contracts.Program.MirNoSharedRace mirFunc {sid} := by\n  \

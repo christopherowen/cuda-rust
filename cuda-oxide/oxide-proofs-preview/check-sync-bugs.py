@@ -85,8 +85,13 @@ EXPECTED_PAIRS: dict[str, str] = {
     "named-barrier-aligned-under-divergent-rendezvous": "caught",
     "tmem-dealloc-teardown-sync-in-sibling-branch": "caught",
     "pdl-bias-read-before-griddepcontrol-wait": "caught",
-    # Category 7: Global slices (1 pair)
+    # Category 7: Global slices, by index digits and by phase (6 pairs)
     "record-digits-share-a-stride": "caught",
+    "ring-shifted-in-place-read-after-the-barrier": "caught",
+    "ring-copied-in-place-from-the-next-block": "caught",
+    "ring-shifted-in-place-divergent-barrier": "caught",
+    "ring-word-written-in-two-phases": "caught",
+    "ring-shifted-in-rounds-with-one-barrier": "caught",
 }
 
 # Standalone calibration & supplementary bug probes:
@@ -216,6 +221,18 @@ def compile_one_kernel(
         proc = subprocess.run(cmd, cwd=CUDA_OXIDE_DIR, env=env, text=True, capture_output=True)
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         ok = proc.returncode == 0 and "[lean-verifier] Verified kernel" in combined
+        # LLVM may drop a read after a barrier if the slice that it reads is `noalias`.
+        source = rs_file.read_text()
+        if ok and "phase_disjoint_writes(" in source:
+            name = source.split("pub fn ")[1].split("(")[0]
+            entries = [
+                ln
+                for ll in Path(tmp).glob("*.ll")
+                for ln in ll.read_text().splitlines()
+                if ln.startswith("define") and f"@{name}(" in ln
+            ]
+            if not entries or any("noalias" in ln for ln in entries):
+                return False, f"error: want `{name}` without `noalias`, found {entries}"
         first_err = next(
             (ln.strip() for ln in combined.splitlines() if "error" in ln.lower()),
             combined[:160],

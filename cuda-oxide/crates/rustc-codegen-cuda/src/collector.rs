@@ -865,6 +865,8 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
             | "cuda_device::thread::__verify_no_oob_idx_config"
             | "cuda_device::__verify_disjoint_writes_config"
             | "cuda_device::thread::__verify_disjoint_writes_config"
+            | "cuda_device::__verify_phase_disjoint_writes_config"
+            | "cuda_device::thread::__verify_phase_disjoint_writes_config"
             | "cuda_device::__verify_writes_all_elems_config"
             | "cuda_device::thread::__verify_writes_all_elems_config"
             | "cuda_device::__verify_no_oob_shared_config"
@@ -892,6 +894,8 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
             || path.starts_with("thread::__verify_no_oob_idx_config::<")
             || path.starts_with("__verify_disjoint_writes_config::<")
             || path.starts_with("thread::__verify_disjoint_writes_config::<")
+            || path.starts_with("__verify_phase_disjoint_writes_config::<")
+            || path.starts_with("thread::__verify_phase_disjoint_writes_config::<")
             || path.starts_with("__verify_writes_all_elems_config::<")
             || path.starts_with("thread::__verify_writes_all_elems_config::<")
             || path.starts_with("__verify_no_oob_shared_config::<")

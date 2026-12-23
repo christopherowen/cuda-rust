@@ -165,7 +165,7 @@ pub fn sgemm_tiled(a: &[f32], b: &[f32], mut c: DisjointSlice<f32, RuntimeRowMaj
 What `#[verify(...)]` unlocks in safe Rust (zero `unsafe`, zero runtime check overhead):
 
 - **Shared-memory tiling & reductions**: Proves `SharedArray` bounds (`no_oob_idx`), cross-thread race freedom (`no_data_race`), and non-divergent `sync_threads()` (`uniform_barriers`).
-- **Plain `&mut [T]` parameters**: Unverified `&mut [T]` kernel parameters are rejected at compile time; `#[verify(no_oob_idx(c), disjoint_writes(c))]` proves cross-thread exclusivity and unlocks `&mut [T]`.
+- **Plain `&mut [T]` parameters**: Unverified `&mut [T]` kernel parameters are rejected at compile time; `#[verify(no_oob_idx(c), disjoint_writes(c))]` proves cross-thread exclusivity and unlocks `&mut [T]`. `phase_disjoint_writes(c)` does the same for a kernel whose threads read what others of their block write after a barrier.
 - **Async TMA, warp rings, 2-CTA clusters, and Blackwell `TMEM`**: Proves `mbarrier` token ordering, `SharedArray<Barrier, N>` ring back-pressure, 2-CTA `cluster_sync()` + `map_shared_rank` rank bounds, `CLC` responses, and `tcgen05` + `TMEM` lifecycles (`tmem_lifecycle`).
 
 See [Provably Safe Kernels (preview)](verified-kernels.md) for the full guide and nine runnable examples from `safe_vecadd` to `2.118 PFLOP/s` Blackwell GEMM.

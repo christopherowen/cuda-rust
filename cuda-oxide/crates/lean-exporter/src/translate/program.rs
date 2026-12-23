@@ -632,6 +632,7 @@ pub(super) fn translate_mir_program(
     let is_verified_param = |p: usize| -> bool {
         spec.no_oob_idx.contains(&p)
             || spec.disjoint_writes.contains(&p)
+            || spec.phase_disjoint_writes.contains(&p)
             || spec.writes_all_elems.contains(&p)
             || spec.mutable_slice_params.contains(&p)
             || spec.requires.iter().any(|r| r.mentions_slice(p))
@@ -640,6 +641,7 @@ pub(super) fn translate_mir_program(
     let is_claimed_param = |p: usize| -> bool {
         spec.no_oob_idx.contains(&p)
             || spec.disjoint_writes.contains(&p)
+            || spec.phase_disjoint_writes.contains(&p)
             || spec.writes_all_elems.contains(&p)
             || spec.mutable_slice_params.contains(&p)
     };
@@ -4256,6 +4258,16 @@ pub(super) fn translate_mir_program(
                 "disjoint_writes",
                 format!(
                     "parameter {p} is listed in `disjoint_writes` but never written in the kernel"
+                ),
+            ));
+        }
+    }
+    for &p in &spec.phase_disjoint_writes {
+        if !written_params.contains(&p) {
+            return Err(reject(
+                "phase_disjoint_writes",
+                format!(
+                    "parameter {p} is listed in `phase_disjoint_writes` but never written in the kernel"
                 ),
             ));
         }

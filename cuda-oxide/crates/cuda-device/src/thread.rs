@@ -1513,6 +1513,14 @@ pub fn __verify_disjoint_writes_config<const PARAM: usize>() {
     // Compiler marker: deliberately empty and removed during MIR import.
 }
 
+/// Internal compiler marker recording a `phase_disjoint_writes(param)`
+/// obligation from `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_phase_disjoint_writes_config<const PARAM: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
 /// Internal compiler marker recording a `writes_all_elems(param)` obligation
 /// from `#[verify(...)]`.
 #[doc(hidden)]

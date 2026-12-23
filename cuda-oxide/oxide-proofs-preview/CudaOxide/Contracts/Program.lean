@@ -58,6 +58,25 @@ def MirDisjointWrites (f : MirFunc) (paramId : Nat) : Prop :=
     ev₁.index = ev₂.index →                                 -- AND both compute the exact same element index,
     t₁ = t₂                                                 -- THEN they are the exact same GPU thread.
 
+/-- **`phase_disjoint_writes(out)`**: `MirDisjointWrites` with credit for block barriers. Barriers
+    are uniform (`UniformBarriers f`, so equal `sync_threads()` counts mean the same CTA epoch), AND
+    a read and a write of one element by two threads of the same block conflict only when both
+    execute in the same phase. Two writes of one element, and accesses from different blocks,
+    conflict in every phase: no block barrier orders the blocks of a grid. -/
+def MirPhaseDisjointWrites (f : MirFunc) (paramId : Nat) : Prop :=
+  UniformBarriers f ∧                                       -- CTA barriers are uniform so `ev.phase` epochs align, AND
+  ∀ env : InputEnv, ∀ t₁ t₂ : ThreadCtx, ∀ ev₁ ev₂ : MemEvent, -- Pick ANY launch `env`, two threads `t₁, t₂`, and two events:
+    f.validInput env →                                      -- IF `env` satisfies launch preconditions,
+    f.validThread t₁ → f.validThread t₂ →                   -- AND both `t₁` and `t₂` are valid GPU threads,
+    EmitsEvent f env t₁ ev₁ → EmitsEvent f env t₂ ev₂ →     -- AND `t₁` emits `ev₁` while `t₂` emits `ev₂`,
+    ev₁.space = .global → ev₂.space = .global →             -- AND both events access global memory,
+    ev₁.bufId = paramId → ev₂.bufId = paramId →             -- AND both target mutable slice parameter `paramId`,
+    (ev₁.isWrite = true ∨ ev₂.isWrite = true) →             -- AND at least one of the two accesses is a write,
+    (t₁.bx = t₂.bx → t₁.by_ = t₂.by_ →                      -- AND, within one block, a read and a write
+      ev₁.isWrite ≠ ev₂.isWrite → ev₁.phase = ev₂.phase) →  --     execute in the same `sync_threads()` phase,
+    ev₁.index = ev₂.index →                                 -- AND both compute the exact same element index,
+    t₁ = t₂                                                 -- THEN they are the exact same GPU thread.
+
 /-- One-way hardware `mbarrier` or `barrier.cta.sync` ordering from producer `ev₁` to consumer `ev₂`. -/
 def asyncOrderedOneWay (f : MirFunc) (env : InputEnv) (ev₁ ev₂ : MemEvent) : Prop :=
   (∃ b s : Nat, ev₁.syncBar = some (b, s) ∧ ev₂.syncBar = none ∧   -- Either `ev₁` released `BAR[s]`
