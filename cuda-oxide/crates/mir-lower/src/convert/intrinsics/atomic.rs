@@ -13,20 +13,42 @@
 //!
 //! # Lowering Strategy
 //!
-//! For nonlocal storage, RMW and compare-exchange lower to standard LLVM IR
-//! instructions. Loads
+//! For nonlocal storage, RMW and compare-exchange of device and block scope
+//! lower to standard LLVM IR instructions, and those of system scope to inline
+//! PTX (see "System Scope" below). Loads
 //! and stores lower to inline PTX, because libNVVM rejects `load atomic` /
 //! `store atomic` outright ("Atomic loads/stores are not supported"):
 //!
-//! | NVVM Op                 | Lowered form                             |
-//! |-------------------------|------------------------------------------|
-//! | `NvvmAtomicLoadOp`      | inline PTX `ld.{sem}.{scope}.{ty}`       |
-//! | `NvvmAtomicStoreOp`     | inline PTX `st.{sem}.{scope}.{ty}`       |
-//! | `NvvmAtomicFenceOp`     | inline PTX or `llvm.nvvm.membar.*`       |
-//! | `NvvmAtomicRmwOp`       | `atomicrmw ... syncscope("device")` `[*]`  |
-//! | `NvvmAtomicCmpxchgOp`   | `cmpxchg ... syncscope("device")`        |
+//! | NVVM Op                        | Lowered form                              |
+//! |--------------------------------|-------------------------------------------|
+//! | `NvvmAtomicLoadOp`             | inline PTX `ld.{sem}.{scope}.{ty}`        |
+//! | `NvvmAtomicStoreOp`            | inline PTX `st.{sem}.{scope}.{ty}`        |
+//! | `NvvmAtomicFenceOp`            | inline PTX or `llvm.nvvm.membar.*`        |
+//! | `NvvmAtomicRmwOp`              | `atomicrmw ... syncscope("device")` `[*]` |
+//! | `NvvmAtomicRmwOp`, system      | inline PTX `atom.relaxed.sys.{op}` `[*]`  |
+//! | `NvvmAtomicCmpxchgOp`          | `cmpxchg ... syncscope("device")`         |
+//! | `NvvmAtomicCmpxchgOp`, system  | inline PTX `atom.{sem}.sys.cas.{ty}`      |
 //!
-//! `[*]` atomicrmw uses fence splitting workaround -- see below.
+//! `[*]` uses the fence splitting workaround -- see below.
+//!
+//! # System Scope
+//!
+//! Before LLVM 23 the NVPTX backend drops the syncscope of `atomicrmw` as well,
+//! and LLVM 21 also that of `cmpxchg`. The instruction comes out as
+//! `atom.global.or.b32`, and PTX takes an `atom` without a scope as `.gpu`.
+//!
+//! - Block scope becomes wider than asked for, which is still correct.
+//! - System scope becomes narrower. Two atomic operations are atomic with
+//!   respect to each other only if the scope of each includes the other, so an
+//!   update by the CPU or by another GPU could be lost.
+//!
+//! So system scope never relies on the backend. PTX lacks some combinations
+//! that LLVM would expand into a compare-and-swap loop, again without the
+//! scope. Those are errors here (see `ptx_rmw_opcode`).
+//!
+//! `atom.add.f32` flushes subnormal inputs and results to zero in global
+//! memory. LLVM 21 emits the same instruction for `atomicrmw fadd`. LLVM 23
+//! uses a loop there that keeps them, now for device and block scope only.
 //!
 //! # atomicrmw Fence Splitting Workaround
 //!
@@ -50,6 +72,8 @@
 //! | Device     | `"device"`         | `.gpu`    |
 //! | Block      | `"block"`          | `.cta`    |
 //! | System     | (default)          | `.sys`    |
+//!
+//! An `atomicrmw` or `cmpxchg` never carries system scope from here.
 
 use crate::convert::intrinsics::common;
 use crate::convert::types::convert_type;
@@ -78,6 +102,7 @@ use pliron::irbuild::inserter::{BlockInsertionPoint, Inserter, OpInsertionPoint}
 use pliron::irbuild::rewriter::Rewriter;
 use pliron::op::Op;
 use pliron::operation::Operation;
+use pliron::printable::Printable;
 use pliron::result::Result;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
@@ -221,6 +246,79 @@ fn ptx_store_template(ord: &NvvmOrdering, scope: &str, ptx_ty: &str) -> Result<S
             other
         ),
     }
+}
+
+/// Operation and type of the PTX `atom` for a read-modify-write of `ty`, or
+/// `None` if PTX has none.
+///
+/// The bitwise operations and `exch` exist for untyped 32 and 64 bits, integer
+/// `add`, `min` and `max` for 32 and 64 bits, and floating-point `add` for
+/// `f16`, `f32` and `f64`. There is no 16-bit `exch`. Integer `add` wraps, so
+/// one unsigned form serves both signs. There is no `sub` either: the caller
+/// adds the negated value.
+fn ptx_rmw_opcode(ctx: &Context, kind: &NvvmRmwKind, ty: TypeHandle) -> Option<&'static str> {
+    let ty = ty.deref(ctx);
+    if let Some(integer) = ty.downcast_ref::<IntegerType>() {
+        let (narrow, wide) = match kind {
+            NvvmRmwKind::Add | NvvmRmwKind::Sub => ("add.u32", "add.u64"),
+            NvvmRmwKind::And => ("and.b32", "and.b64"),
+            NvvmRmwKind::Or => ("or.b32", "or.b64"),
+            NvvmRmwKind::Xor => ("xor.b32", "xor.b64"),
+            NvvmRmwKind::Xchg => ("exch.b32", "exch.b64"),
+            NvvmRmwKind::Min => ("min.s32", "min.s64"),
+            NvvmRmwKind::Max => ("max.s32", "max.s64"),
+            NvvmRmwKind::UMin => ("min.u32", "min.u64"),
+            NvvmRmwKind::UMax => ("max.u32", "max.u64"),
+            NvvmRmwKind::FAdd => return None,
+        };
+        return match integer.width() {
+            32 => Some(narrow),
+            64 => Some(wide),
+            _ => None,
+        };
+    }
+    match kind {
+        NvvmRmwKind::FAdd if ty.is::<llvm_types::HalfType>() => Some("add.noftz.f16"),
+        NvvmRmwKind::FAdd if ty.is::<FP32Type>() => Some("add.f32"),
+        NvvmRmwKind::FAdd if ty.is::<FP64Type>() => Some("add.f64"),
+        NvvmRmwKind::Xchg if ty.is::<FP32Type>() => Some("exch.b32"),
+        NvvmRmwKind::Xchg if ty.is::<FP64Type>() || ty.is::<llvm_types::PointerType>() => {
+            Some("exch.b64")
+        }
+        _ => None,
+    }
+}
+
+/// Inline-PTX template for a compare-exchange.
+///
+/// PTX has one ordering for both outcomes, so this is the weakest that covers
+/// both. As for a SeqCst load, SeqCst becomes `fence.sc.{scope}` followed by an
+/// acquire operation, fused into one template.
+fn ptx_cas_template(
+    success: &NvvmOrdering,
+    failure: &NvvmOrdering,
+    scope: &str,
+    ptx_ty: &str,
+) -> Result<String> {
+    use NvvmOrdering::*;
+    let sem = match (success, failure) {
+        (_, Release | AcqRel) => {
+            return pliron::input_err_noloc!(
+                "atomic compare-exchange cannot have {:?} failure ordering; use Relaxed, Acquire or SeqCst",
+                failure
+            );
+        }
+        (SeqCst, _) | (_, SeqCst) => {
+            return Ok(format!(
+                "fence.sc.{scope}; atom.acquire.{scope}.cas.{ptx_ty} $0, [$1], $2, $3;"
+            ));
+        }
+        (AcqRel, _) | (Release, Acquire) => "acq_rel",
+        (Release, Relaxed) => "release",
+        (Acquire, _) | (Relaxed, Acquire) => "acquire",
+        (Relaxed, Relaxed) => "relaxed",
+    };
+    Ok(format!("atom.{sem}.{scope}.cas.{ptx_ty} $0, [$1], $2, $3;"))
 }
 
 /// Emit a memory fence.
@@ -423,6 +521,93 @@ fn lower_for_storage(
     rewriter.set_insertion_point_before_operation(source);
     rewriter.replace_operation_with_values(ctx, source, values);
     Ok(())
+}
+
+/// Emit a PTX `atom` that returns the old value.
+///
+/// `values` are the operands after the address. They have one type, which is
+/// the result's too.
+fn ptx_atom(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    source: Ptr<Operation>,
+    storage: Value,
+    values: &[Value],
+    template: &str,
+) -> Result<Value> {
+    let value_type = values[0].get_type(ctx);
+    let (_, register, staging_type) = ptx_type_and_reg(ctx, value_type)
+        .ok_or_else(|| pliron::input_error_noloc!("atomic update of unsupported operand type"))?;
+    // As for loads: the dispatch has excluded local storage, so the generic
+    // address is valid.
+    let mut operands = vec![cast_storage(ctx, rewriter, source, storage, 0)];
+    let mut constraints = format!("={register},l");
+    for &value in values {
+        operands.push(match staging_type {
+            Some(integer_type) => {
+                let bitcast = llvm::BitcastOp::new(ctx, value, integer_type).get_operation();
+                insert_atomic_instruction(ctx, rewriter, source, bitcast);
+                bitcast.deref(ctx).get_result(0)
+            }
+            None => value,
+        });
+        constraints.push(',');
+        constraints.push_str(register);
+    }
+    constraints.push_str(",~{memory}");
+    let assembly = llvm::InlineAsmOp::build(
+        ctx,
+        staging_type.unwrap_or(value_type),
+        operands,
+        template,
+        &constraints,
+        AsmKind::SideEffect,
+    )
+    .get_operation();
+    insert_atomic_instruction(ctx, rewriter, source, assembly);
+    let old = assembly.deref(ctx).get_result(0);
+    if staging_type.is_none() {
+        return Ok(old);
+    }
+    let bitcast = llvm::BitcastOp::new(ctx, old, value_type).get_operation();
+    insert_atomic_instruction(ctx, rewriter, source, bitcast);
+    Ok(bitcast.deref(ctx).get_result(0))
+}
+
+/// Emit a relaxed read-modify-write of system scope as inline PTX. LLVM 21 and
+/// 22 would emit an `atomicrmw` without its scope, as `.gpu`.
+fn system_rmw(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    source: Ptr<Operation>,
+    storage: Value,
+    value: Value,
+    kind: &NvvmRmwKind,
+) -> Result<Value> {
+    let value_type = value.get_type(ctx);
+    let Some(opcode) = ptx_rmw_opcode(ctx, kind, value_type) else {
+        return pliron::input_err!(
+            source.deref(ctx).loc(),
+            "PTX has no `atom` instruction for a system-scope {:?} of type {}; use a wider type, or device scope if no CPU or other GPU accesses the memory",
+            kind,
+            value_type.disp(ctx)
+        );
+    };
+    let value = if matches!(kind, NvvmRmwKind::Sub) {
+        let zero = if opcode.ends_with("64") {
+            common::create_i64_const(ctx, rewriter, 0)
+        } else {
+            common::create_i32_const(ctx, rewriter, 0)
+        };
+        let negated = llvm::SubOp::new_with_overflow_flag(ctx, zero, value, Default::default())
+            .get_operation();
+        insert_atomic_instruction(ctx, rewriter, source, negated);
+        negated.deref(ctx).get_result(0)
+    } else {
+        value
+    };
+    let template = format!("atom.relaxed.sys.{opcode} $0, [$1], $2;");
+    ptx_atom(ctx, rewriter, source, storage, &[value], &template)
 }
 
 fn private_load(
@@ -640,7 +825,7 @@ pub(crate) fn convert_atomic_store(
 }
 
 // =============================================================================
-// Read-Modify-Write (with fence splitting workaround)
+// Read-Modify-Write (with fence splitting, and inline PTX for system scope)
 // =============================================================================
 
 pub(crate) fn convert_atomic_rmw(
@@ -673,16 +858,21 @@ pub(crate) fn convert_atomic_rmw(
                 }
                 NvvmOrdering::Relaxed | NvvmOrdering::Acquire => {}
             }
-            let atomic = llvm::AtomicRmwOp::new(
-                ctx,
-                storage,
-                value,
-                map_rmw_kind(&kind),
-                LlvmAtomicOrdering::Monotonic,
-                map_scope(&scope),
-            )
-            .get_operation();
-            insert_atomic_instruction(ctx, rewriter, op, atomic);
+            let old = if matches!(scope, NvvmScope::System) {
+                system_rmw(ctx, rewriter, op, storage, value, &kind)?
+            } else {
+                let atomic = llvm::AtomicRmwOp::new(
+                    ctx,
+                    storage,
+                    value,
+                    map_rmw_kind(&kind),
+                    LlvmAtomicOrdering::Monotonic,
+                    map_scope(&scope),
+                )
+                .get_operation();
+                insert_atomic_instruction(ctx, rewriter, op, atomic);
+                atomic.deref(ctx).get_result(0)
+            };
             match ordering {
                 NvvmOrdering::Acquire | NvvmOrdering::AcqRel => {
                     emit_fence(ctx, rewriter, op, LlvmAtomicOrdering::Acquire, &scope)?;
@@ -692,7 +882,7 @@ pub(crate) fn convert_atomic_rmw(
                 }
                 NvvmOrdering::Relaxed | NvvmOrdering::Release => {}
             }
-            Ok(vec![atomic.deref(ctx).get_result(0)])
+            Ok(vec![old])
         },
     )
 }
@@ -708,8 +898,10 @@ pub(crate) fn convert_atomic_cmpxchg(
     _operands_info: &OperandsInfo,
 ) -> Result<()> {
     let nvvm_op = NvvmAtomicCmpxchgOp::new(op);
-    let success_ordering = map_ordering(&nvvm_op.success_ordering(ctx));
-    let failure_ordering = map_ordering(&nvvm_op.failure_ordering(ctx));
+    let success = nvvm_op.success_ordering(ctx);
+    let failure = nvvm_op.failure_ordering(ctx);
+    let success_ordering = map_ordering(&success);
+    let failure_ordering = map_ordering(&failure);
     let scope = nvvm_op.scope(ctx);
     let pointer = op.deref(ctx).get_operand(0);
     let expected = op.deref(ctx).get_operand(1);
@@ -733,6 +925,19 @@ pub(crate) fn convert_atomic_cmpxchg(
                 insert_atomic_instruction(ctx, rewriter, op, selected);
                 let selected_value = selected.deref(ctx).get_result(0);
                 private_store(ctx, rewriter, op, storage, selected_value);
+                return Ok(vec![old]);
+            }
+            // LLVM 21 keeps the ordering of a `cmpxchg` and drops its scope.
+            if matches!(scope, NvvmScope::System) {
+                let value_type = expected.get_type(ctx);
+                let (ptx_type, _, _) = ptx_type_and_reg(ctx, value_type).ok_or_else(|| {
+                    pliron::input_error_noloc!(
+                        "atomic compare-exchange of unsupported operand type"
+                    )
+                })?;
+                let template = ptx_cas_template(&success, &failure, ptx_scope(&scope), ptx_type)?;
+                let values = [expected, replacement];
+                let old = ptx_atom(ctx, rewriter, op, storage, &values, &template)?;
                 return Ok(vec![old]);
             }
             let atomic = llvm::AtomicCmpxchgOp::new(

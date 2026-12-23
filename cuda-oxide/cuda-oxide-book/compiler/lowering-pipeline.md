@@ -712,6 +712,11 @@ of being handed to libNVVM. That rewrite needs `sm_70` or newer. A failure
 ordering stronger than the success ordering is never rewritten; it is
 rejected outright.
 
+Atomics of system scope arrive here as inline PTX already, floating-point ones
+included. MIR lowering states their scope itself, because the PTX path has the
+same problem: before LLVM 23, `llc` drops the scope of an `atomicrmw`, and PTX
+takes an `atom` without a scope as `.gpu`.
+
 Monotonic is the only ordering an `atomicrmw` reaches here because MIR lowering
 has already split Rust's stronger orderings into separate fences, so the
 instruction itself carries none.

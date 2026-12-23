@@ -6,6 +6,7 @@
 use dialect_nvvm::ops as nvvm;
 use llvm_export::ops as llvm;
 use pliron::builtin::op_interfaces::{CallOpCallable, CallOpInterface, SymbolOpInterface};
+use pliron::common_traits::Verify;
 use pliron::context::Context;
 use pliron::linked_list::ContainsLinkedList;
 use pliron::op::Op;
@@ -926,5 +927,341 @@ fn test_first_class_atomic_fence_rejects_relaxed() -> Result<(), anyhow::Error> 
         result.is_err(),
         "Relaxed is not a valid atomic fence ordering and must be rejected"
     );
+    Ok(())
+}
+
+/// The atomic instructions of the lowered kernel, in order: the template and
+/// constraints of inline PTX, the name and scope of an LLVM atomic, and the
+/// callee of a fence intrinsic.
+fn atomic_sequence(ctx: &Context, module: pliron::context::Ptr<Operation>) -> Vec<String> {
+    use llvm_export::op_interfaces::SyncScopeInterface;
+
+    let mut sequence = vec![];
+    for op in lowered_kernel_body(ctx, module) {
+        if let Some(asm) = Operation::get_op::<llvm::InlineAsmOp>(op, ctx) {
+            let template =
+                String::from((*asm.get_attr_llvm_inline_asm_template(ctx).unwrap()).clone());
+            let constraints =
+                String::from((*asm.get_attr_llvm_inline_asm_constraints(ctx).unwrap()).clone());
+            assert_eq!(
+                llvm::asm_kind(ctx, &asm),
+                llvm::AsmKind::SideEffect,
+                "{template}"
+            );
+            sequence.push(format!("{template} {constraints}"));
+        } else if let Some(rmw) = Operation::get_op::<llvm::AtomicRmwOp>(op, ctx) {
+            sequence.push(format!("atomicrmw {}", rmw.syncscope(ctx).to_name()));
+        } else if let Some(cas) = Operation::get_op::<llvm::AtomicCmpxchgOp>(op, ctx) {
+            sequence.push(format!("cmpxchg {}", cas.syncscope(ctx).to_name()));
+        } else if let Some(call) = Operation::get_op::<llvm::CallOp>(op, ctx)
+            && let CallOpCallable::Direct(callee) = call.callee(ctx)
+        {
+            sequence.push(callee.to_string());
+        }
+    }
+    sequence
+}
+
+/// An `atom` without a scope is `.gpu` in PTX, and LLVM 21 drops the scope of
+/// `atomicrmw` and `cmpxchg`. So every update of system scope must state
+/// `.sys` in inline PTX, for every type and in every nonlocal storage, and an
+/// update that PTX lacks must be refused instead of losing its scope.
+#[test]
+fn test_system_scope_rmw_lowers_to_scoped_ptx() -> Result<(), anyhow::Error> {
+    use dialect_mir::types::{MirFP16Type, MirPtrType};
+    use dialect_nvvm::ops::atomic::{AtomicOrdering, AtomicRmwKind, AtomicScope, NvvmAtomicRmwOp};
+    use pliron::builtin::types::{FP32Type, FP64Type, IntegerType, Signedness};
+    use pliron::r#type::{TypeHandle, Typed};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Value {
+        U32,
+        I32,
+        U64,
+        I64,
+        F16,
+        F32,
+        F64,
+        Pointer,
+    }
+    use AtomicRmwKind::*;
+    use Value::*;
+    let cases = [
+        (U32, Add, Some("add.u32")),
+        (U32, Sub, Some("add.u32")),
+        (U32, And, Some("and.b32")),
+        (U32, Or, Some("or.b32")),
+        (U32, Xor, Some("xor.b32")),
+        (U32, Xchg, Some("exch.b32")),
+        (U32, UMin, Some("min.u32")),
+        (U32, UMax, Some("max.u32")),
+        (I32, Add, Some("add.u32")),
+        (I32, Sub, Some("add.u32")),
+        (I32, Min, Some("min.s32")),
+        (I32, Max, Some("max.s32")),
+        (U64, Add, Some("add.u64")),
+        (U64, Sub, Some("add.u64")),
+        (U64, And, Some("and.b64")),
+        (U64, Or, Some("or.b64")),
+        (U64, Xor, Some("xor.b64")),
+        (U64, Xchg, Some("exch.b64")),
+        (U64, UMin, Some("min.u64")),
+        (U64, UMax, Some("max.u64")),
+        (I64, Add, Some("add.u64")),
+        (I64, Sub, Some("add.u64")),
+        (I64, Min, Some("min.s64")),
+        (I64, Max, Some("max.s64")),
+        (F16, FAdd, Some("add.noftz.f16")),
+        (F16, Xchg, None),
+        (F32, FAdd, Some("add.f32")),
+        (F32, Xchg, Some("exch.b32")),
+        (F64, FAdd, Some("add.f64")),
+        (F64, Xchg, Some("exch.b64")),
+        (Pointer, Xchg, Some("exch.b64")),
+    ];
+
+    // Generic, global, shared and cluster-shared storage.
+    for space in [0, 1, 3, 7] {
+        for (value, kind, opcode) in cases.clone() {
+            for scope in [AtomicScope::System, AtomicScope::Device, AtomicScope::Block] {
+                let case = format!("{value:?} {kind:?} {scope:?} in space {space}");
+                let mut ctx = make_test_ctx();
+                let ty: TypeHandle = match value {
+                    U32 => IntegerType::get(&ctx, 32, Signedness::Unsigned).into(),
+                    I32 => IntegerType::get(&ctx, 32, Signedness::Signed).into(),
+                    U64 => IntegerType::get(&ctx, 64, Signedness::Unsigned).into(),
+                    I64 => IntegerType::get(&ctx, 64, Signedness::Signed).into(),
+                    F16 => MirFP16Type::get(&ctx).into(),
+                    F32 => FP32Type::get(&ctx).into(),
+                    F64 => FP64Type::get(&ctx).into(),
+                    Pointer => {
+                        let pointee = IntegerType::get(&ctx, 32, Signedness::Unsigned);
+                        MirPtrType::get_generic(&mut ctx, pointee.into(), true).into()
+                    }
+                };
+                let storage = MirPtrType::get(&mut ctx, ty, true, space);
+                let (module, entry) = build_test_kernel(&mut ctx, vec![storage.into(), ty]);
+                let address = entry.deref(&ctx).get_argument(0);
+                let operand = entry.deref(&ctx).get_argument(1);
+                NvvmAtomicRmwOp::build(
+                    &mut ctx,
+                    address,
+                    operand,
+                    ty,
+                    kind.clone(),
+                    AtomicOrdering::Relaxed,
+                    scope.clone(),
+                )
+                .get_operation()
+                .insert_at_back(entry, &ctx);
+                append_return(&mut ctx, entry);
+
+                let lowered = mir_lower::lower_mir_to_llvm(&mut ctx, module);
+                let system = scope == AtomicScope::System;
+                if system && opcode.is_none() {
+                    let error = lowered.expect_err(&case).to_string();
+                    assert!(
+                        error.contains("PTX has no `atom` instruction for a system-scope Xchg"),
+                        "{case}: {error}"
+                    );
+                    continue;
+                }
+                lowered.map_err(|error| anyhow::anyhow!("{case}: {error}"))?;
+                module
+                    .deref(&ctx)
+                    .verify(&ctx)
+                    .map_err(|error| anyhow::anyhow!("{case}: {error}"))?;
+
+                let mut want = vec![];
+                if space == 0 {
+                    want.push("llvm_nvvm_isspacep_local".to_string());
+                }
+                want.push(match (&scope, opcode) {
+                    (AtomicScope::System, Some(opcode)) => {
+                        let register = match value {
+                            F16 => "h",
+                            U32 | I32 | F32 => "r",
+                            U64 | I64 | F64 | Pointer => "l",
+                        };
+                        format!(
+                            "atom.relaxed.sys.{opcode} $0, [$1], $2; ={register},l,{register},~{{memory}}"
+                        )
+                    }
+                    (AtomicScope::Block, _) => "atomicrmw block".to_string(),
+                    _ => "atomicrmw device".to_string(),
+                });
+                assert_eq!(atomic_sequence(&ctx, module), want, "{case}");
+
+                if !system {
+                    continue;
+                }
+                // The asm sees a generic address, an integer or pointer value,
+                // and for a subtraction the negated value.
+                let body = lowered_kernel_body(&ctx, module);
+                let atom = *body
+                    .iter()
+                    .find(|&&op| Operation::get_op::<llvm::InlineAsmOp>(op, &ctx).is_some())
+                    .unwrap();
+                let address_ty = atom.deref(&ctx).get_operand(0).get_type(&ctx);
+                assert_eq!(
+                    address_ty
+                        .deref(&ctx)
+                        .downcast_ref::<llvm_export::types::PointerType>()
+                        .unwrap()
+                        .address_space(),
+                    0,
+                    "{case}"
+                );
+                let value_ty = atom.deref(&ctx).get_operand(1).get_type(&ctx);
+                assert_eq!(
+                    value_ty.deref(&ctx).downcast_ref::<IntegerType>().is_some(),
+                    value != Pointer,
+                    "{case}"
+                );
+                assert_eq!(
+                    atom.deref(&ctx).get_result(0).get_type(&ctx),
+                    value_ty,
+                    "{case}"
+                );
+                if kind == Sub {
+                    let negated = *body
+                        .iter()
+                        .rfind(|&&op| Operation::get_op::<llvm::SubOp>(op, &ctx).is_some())
+                        .unwrap();
+                    assert_eq!(negated.deref(&ctx).get_operand(1), operand, "{case}");
+                    assert_eq!(
+                        atom.deref(&ctx).get_operand(1),
+                        negated.deref(&ctx).get_result(0),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The inline PTX of a system-scope update stays relaxed, between the same
+/// fences as before.
+#[test]
+fn test_system_scope_rmw_keeps_the_split_fences() -> Result<(), anyhow::Error> {
+    use dialect_mir::types::MirPtrType;
+    use dialect_nvvm::ops::atomic::{AtomicOrdering, AtomicRmwKind, AtomicScope, NvvmAtomicRmwOp};
+    use pliron::builtin::types::{IntegerType, Signedness};
+
+    const ATOM: &str = "atom.relaxed.sys.or.b32 $0, [$1], $2; =r,l,r,~{memory}";
+    const FENCE: &str = "fence.acq_rel.sys; ~{memory}";
+    const MEMBAR: &str = "llvm_nvvm_membar_sys";
+    for (ordering, want) in [
+        (AtomicOrdering::Relaxed, vec![ATOM]),
+        (AtomicOrdering::Acquire, vec![ATOM, FENCE]),
+        (AtomicOrdering::Release, vec![FENCE, ATOM]),
+        (AtomicOrdering::AcqRel, vec![FENCE, ATOM, FENCE]),
+        (AtomicOrdering::SeqCst, vec![MEMBAR, ATOM, MEMBAR]),
+    ] {
+        let mut ctx = make_test_ctx();
+        let u32_ty = IntegerType::get(&ctx, 32, Signedness::Unsigned);
+        let storage = MirPtrType::get_global(&mut ctx, u32_ty.into(), true);
+        let (module, entry) = build_test_kernel(&mut ctx, vec![storage.into(), u32_ty.into()]);
+        let address = entry.deref(&ctx).get_argument(0);
+        let value = entry.deref(&ctx).get_argument(1);
+        NvvmAtomicRmwOp::build(
+            &mut ctx,
+            address,
+            value,
+            u32_ty.into(),
+            AtomicRmwKind::Or,
+            ordering.clone(),
+            AtomicScope::System,
+        )
+        .get_operation()
+        .insert_at_back(entry, &ctx);
+        append_return(&mut ctx, entry);
+        mir_lower::lower_mir_to_llvm(&mut ctx, module)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        assert_eq!(atomic_sequence(&ctx, module), want, "{ordering:?}");
+    }
+    Ok(())
+}
+
+/// PTX has one ordering for both outcomes of a compare-exchange. It must cover
+/// the success and the failure ordering, and the scope must be `.sys`.
+#[test]
+fn test_system_scope_compare_exchange_lowers_to_scoped_ptx() -> Result<(), anyhow::Error> {
+    use AtomicOrdering::*;
+    use dialect_mir::types::MirPtrType;
+    use dialect_nvvm::ops::atomic::{AtomicOrdering, AtomicScope, NvvmAtomicCmpxchgOp};
+    use pliron::builtin::types::{IntegerType, Signedness};
+    use pliron::r#type::TypeHandle;
+
+    for (success, failure, want) in [
+        (Relaxed, Relaxed, "atom.relaxed.sys"),
+        (Relaxed, Acquire, "atom.acquire.sys"),
+        (Relaxed, SeqCst, "fence.sc.sys; atom.acquire.sys"),
+        (Acquire, Relaxed, "atom.acquire.sys"),
+        (Acquire, Acquire, "atom.acquire.sys"),
+        (Release, Relaxed, "atom.release.sys"),
+        (Release, Acquire, "atom.acq_rel.sys"),
+        (AcqRel, Relaxed, "atom.acq_rel.sys"),
+        (AcqRel, Acquire, "atom.acq_rel.sys"),
+        (SeqCst, Relaxed, "fence.sc.sys; atom.acquire.sys"),
+        (SeqCst, SeqCst, "fence.sc.sys; atom.acquire.sys"),
+    ] {
+        for (width, pointer) in [(32, false), (64, false), (64, true)] {
+            for scope in [AtomicScope::System, AtomicScope::Device, AtomicScope::Block] {
+                let mut ctx = make_test_ctx();
+                let integer: TypeHandle =
+                    IntegerType::get(&ctx, width, Signedness::Unsigned).into();
+                let ty = if pointer {
+                    MirPtrType::get_generic(&mut ctx, integer, true).into()
+                } else {
+                    integer
+                };
+                let storage = MirPtrType::get_global(&mut ctx, ty, true);
+                let (module, entry) = build_test_kernel(&mut ctx, vec![storage.into(), ty, ty]);
+                let address = entry.deref(&ctx).get_argument(0);
+                let expected = entry.deref(&ctx).get_argument(1);
+                let replacement = entry.deref(&ctx).get_argument(2);
+                NvvmAtomicCmpxchgOp::build(
+                    &mut ctx,
+                    address,
+                    expected,
+                    replacement,
+                    ty,
+                    success.clone(),
+                    failure.clone(),
+                    scope.clone(),
+                )
+                .get_operation()
+                .insert_at_back(entry, &ctx);
+                append_return(&mut ctx, entry);
+                mir_lower::lower_mir_to_llvm(&mut ctx, module)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+                let register = if width == 32 { "r" } else { "l" };
+                let want = match scope {
+                    AtomicScope::System => format!(
+                        "{want}.cas.b{width} $0, [$1], $2, $3; ={register},l,{register},{register},~{{memory}}"
+                    ),
+                    AtomicScope::Device => "cmpxchg device".to_string(),
+                    AtomicScope::Block => "cmpxchg block".to_string(),
+                };
+                assert_eq!(
+                    atomic_sequence(&ctx, module),
+                    [want],
+                    "{success:?} {failure:?} {scope:?}"
+                );
+                // Operand order: PTX `cas` compares with the second operand.
+                if scope == AtomicScope::System {
+                    let atom = lowered_kernel_body(&ctx, module)
+                        .into_iter()
+                        .find(|&op| Operation::get_op::<llvm::InlineAsmOp>(op, &ctx).is_some())
+                        .unwrap();
+                    assert_eq!(atom.deref(&ctx).get_operand(1), expected);
+                    assert_eq!(atom.deref(&ctx).get_operand(2), replacement);
+                }
+            }
+        }
+    }
     Ok(())
 }

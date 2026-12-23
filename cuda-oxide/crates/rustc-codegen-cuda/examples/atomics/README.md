@@ -282,21 +282,33 @@ lowers to `atom.acq_rel.cta.global.add.u32` directly. Fence splitting is
 still emitted so the LLVM 21/22 floor keeps producing correctly ordered
 PTX; it can be removed when the supported-llc floor moves to 23.
 
-### Syncscopes work on everything except `atomicrmw` (fixed in LLVM 23)
+### Syncscopes are dropped from `atomicrmw`, and by LLVM 21 from `cmpxchg` (fixed in LLVM 23)
 
-| Instruction    | llc-21/22 scope support          | llc-23 |
-|----------------|----------------------------------|--------|
-| `load atomic`  | Yes (`.gpu`, `.cta`, `.sys`)     | Yes    |
-| `store atomic` | Yes                              | Yes    |
-| `cmpxchg`      | Yes                              | Yes    |
-| `fence`        | Yes                              | Yes    |
-| `atomicrmw`    | No (same bug as orderings)       | Yes    |
+| Instruction    | llc-21/22 scope support                          | llc-23 |
+|----------------|--------------------------------------------------|--------|
+| `load atomic`  | Yes (`.gpu`, `.cta`, `.sys`)                     | Yes    |
+| `store atomic` | Yes                                              | Yes    |
+| `cmpxchg`      | Not in 21 (21.1.8: `atom.acquire.global.cas.b32`) | Yes    |
+| `fence`        | Yes                                              | Yes    |
+| `atomicrmw`    | No (same bug as orderings)                       | Yes    |
 
-The fence-splitting workaround also fixes scope on 21/22: the fences carry
-the correct syncscope even though the `atomicrmw` itself doesn't.
+PTX takes an `atom` without a scope as `.gpu`. That is too narrow for
+**system scope**: an update by the CPU or by another GPU could be lost, and
+the fences around it don't change that. So `SystemAtomic*` and
+`core::sync::atomic` never rely on LLVM for the scope. Their updates are
+inline PTX, with every llc:
 
-**Note:** For `Relaxed` ordering (no fences emitted) on llc-21/22, the bare
-`atomicrmw` instruction loses its scope entirely. For example,
+```text
+fetch_or, Relaxed:          atom.relaxed.sys.or.b32
+compare_exchange, SeqCst:   fence.sc.sys; atom.acquire.sys.cas.b32
+```
+
+`SystemAtomicF16::swap` is a compile error, because PTX has no 16-bit
+exchange. `SystemAtomicF32::fetch_add` is `atom.relaxed.sys.add.f32`, which
+flushes subnormals to zero in global memory; see the lowering note above.
+
+**Note:** At block scope the bare `atomicrmw` instruction still loses its
+scope on llc-21/22. For example,
 `BlockAtomicU32::fetch_add` with `Relaxed` emits `atom.add.u32` (defaulting
 to `.gpu`) instead of `atom.cta.add.u32`. This is functionally correct
 (`.gpu` is a superset of `.cta`) but not optimal. The pinned llc-23 keeps
@@ -324,6 +336,7 @@ dialect-nvvm  (ops/atomic.rs)                     ← NvvmAtomicRmwOp { kind: Ad
         │                                            ordering: AcqRel, scope: Device }
         ▼
 mir-lower     (convert/intrinsics/atomic.rs)      ← Fence splitting + LlvmAtomicRmwOp
+        │                                            (system scope: inline PTX)
         │
         ▼
 llvm-export   (export/)                           ← Textual LLVM IR:
@@ -341,7 +354,7 @@ llc                                               ← PTX:
 
 | Error                                    | Cause                 | Solution                                           |
 |------------------------------------------|-----------------------|----------------------------------------------------|
-| Scope missing from PTX                   | Using llc-21 or older | Set `CUDA_OXIDE_LLC=/path/to/llc-22` (or newer)    |
+| Device or block scope missing from PTX   | Using llc-21 or 22    | Set `CUDA_OXIDE_LLC=/path/to/llc-23` (or newer)    |
 | `PTX generation failed: llc not found`   | No LLVM installed     | `sudo apt install llvm-22` or set `CUDA_OXIDE_LLC` |
 | `CUDA_ERROR_NO_DEVICE`                   | No GPU available      | Ensure NVIDIA driver is installed                  |
 | `Failed to load PTX module`              | PTX file missing      | Run via `cargo oxide run atomics`                  |

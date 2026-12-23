@@ -609,11 +609,17 @@ define_integer_atomic! {
 
 define_float_atomic! {
     /// 16-bit float atomic, **system scope** (`.sys`).
+    ///
+    /// `swap` is a compile error: PTX has no 16-bit exchange, and the
+    /// compare-and-swap loop that LLVM puts in its place may lack the scope.
     pub struct SystemAtomicF16(f16);
 }
 
 define_float_atomic! {
     /// 32-bit float atomic, **system scope** (`.sys`).
+    ///
+    /// `fetch_add` and `fetch_sub` are always `atom.add.f32`, which flushes
+    /// subnormal inputs and results to zero in global memory.
     pub struct SystemAtomicF32(f32);
 }
 
