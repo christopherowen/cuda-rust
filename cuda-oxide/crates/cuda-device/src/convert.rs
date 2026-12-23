@@ -54,6 +54,32 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
+/// Widens raw `bf16` bits to `f32` with the instruction `cvt.f32.bf16`.
+///
+/// Only for a NaN can the result differ from that of [`bf16_to_f32`]. PTX
+/// leaves open which NaN the instruction gives, so a signalling NaN need not
+/// stay one. [`bf16_to_f32`] shifts the bits, which keeps the sign and the
+/// payload of every NaN and never makes a signalling one quiet. All other
+/// values, subnormals included, convert exactly in both.
+///
+/// Device-only: panics on the host. Requires `sm_80`.
+#[must_use]
+#[inline(always)]
+pub fn cvt_f32_bf16(bits: u16) -> f32 {
+    let value: f32;
+    // SAFETY: the instruction reads one 16-bit register and writes one `f32`
+    // register. It touches no memory.
+    unsafe {
+        crate::ptx_asm!(
+            "cvt.f32.bf16 %0, %1;",
+            out("=f") value,
+            in("h") bits,
+            options(register_only),
+        );
+    }
+    value
+}
+
 /// Packs two raw `bf16` bit patterns into a `u32`, low half first.
 #[must_use]
 #[inline(always)]

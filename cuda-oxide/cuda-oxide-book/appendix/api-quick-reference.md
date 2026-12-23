@@ -444,6 +444,7 @@ pub fn sum8_bf16(x: &[u16], mut out: DisjointSlice<f32>) {
 | Function                   | Signature             | Description                               |
 |:---------------------------|:----------------------|:------------------------------------------|
 | `bf16_to_f32(bits)`        | `(u16) -> f32`        | Widen raw BF16 bits to FP32               |
+| `cvt_f32_bf16(bits)`       | `(u16) -> f32`        | `cvt.f32.bf16`: NaNs may differ (sm_80+)  |
 | `f32_to_bf16_rne(val)`     | `(f32) -> u16`        | Round FP32 to BF16 (nearest-even)         |
 | `cvt_f32x2_bf16x2(packed)` | `(u32) -> (f32, f32)` | Unpack two BF16 values (`lo, hi`)         |
 | `cvt_f32x2_f16x2(packed)`  | `(u32) -> (f32, f32)` | Unpack two FP16 values (`lo, hi`)         |
