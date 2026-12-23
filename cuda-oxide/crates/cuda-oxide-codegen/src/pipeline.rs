@@ -107,6 +107,7 @@ enum ToolchainPolicy<'a> {
 pub(crate) struct ValidatedBackendOptions<'a> {
     options: BackendOptions,
     device_arch: Option<&'a cuda_target_spec::DeviceArch>,
+    ptx_version: Option<ptx_parse::PtxVersion>,
 }
 
 impl<'a> ValidatedBackendOptions<'a> {
@@ -116,14 +117,21 @@ impl<'a> ValidatedBackendOptions<'a> {
             .as_ref()
             .map(crate::options::DeviceArchHint::as_device_arch)
             .transpose()?;
+        let ptx_version = options
+            .ptx_version
+            .as_ref()
+            .map(crate::options::StatedPtxVersion::as_version)
+            .transpose()?;
         // Downstream controls contain no raw hint; selection uses only the proof.
         let options = BackendOptions {
             device_arch_hint: None,
+            ptx_version: None,
             ..options.clone()
         };
         Ok(Self {
             options,
             device_arch,
+            ptx_version,
         })
     }
 
@@ -133,6 +141,11 @@ impl<'a> ValidatedBackendOptions<'a> {
 
     pub(crate) fn device_arch(&self) -> Option<&cuda_target_spec::DeviceArch> {
         self.device_arch
+    }
+
+    /// The version the module header is to state instead of `llc`'s.
+    pub(crate) fn ptx_version(&self) -> Option<ptx_parse::PtxVersion> {
+        self.ptx_version
     }
 
     #[cfg(test)]

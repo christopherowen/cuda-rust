@@ -564,6 +564,7 @@ backend = "/path/to/librustc_codegen_cuda.so"
 default-arch = "sm_86"
 extra-rustflags = ["--cfg", "my_device_cfg"]
 short-pointers = false   # OptiX programs; see below
+ptx-version = "9.2"      # `ptx_asm!` newer than llc; see below
 
 [env]
 MY_BUILD_FLAG = "1"
@@ -643,6 +644,31 @@ The setting exists only on the `llc` PTX route. NVVM IR/LTOIR output
 (`--emit-nvvm-ir`, `emit-ltoir`, `--materialize-cubin`), a libdevice module
 that falls back to libNVVM, and the CUTLASS backend fail with an error naming
 `CUDA_OXIDE_NO_SHORT_PTR` instead of compiling short pointers.
+
+### PTX version of the module header
+
+`llc` writes the `.version` that the target and its own instructions need, and
+none newer than it knows: LLVM 21 stops at 8.8, LLVM 23 at 9.1. It doesn't read
+`ptx_asm!`, so a kernel with an instruction of a later PTX ISA there gets a
+header that ptxas and the driver refuse (`Feature 'cvt.bf16x2.e2m1x2' requires
+PTX ISA .version 9.2 or later`). Such a project states the version itself:
+
+```toml
+ptx-version = "9.2"
+```
+
+(or `CUDA_OXIDE_PTX_VERSION=9.2` in the environment; both together in this file
+are a config error). It is written into the header after `llc` and changes no
+other byte of the PTX. A version lower than the one `llc` wrote fails the
+build. Whether it covers every `ptx_asm!` instruction is for `ptxas` to say.
+
+State the lowest version that ptxas accepts, not the newest one: a driver
+refuses PTX of a later ISA than its own, whatever instructions it has. The PTX
+ISA manual's release history names the driver for each version (9.0: r580, 9.1:
+r590, 9.2: r595, 9.5: r620).
+
+The setting is for PTX that `llc` writes. NVVM IR/LTOIR output, cubins made from
+it, and the CUTLASS backend have no such header and don't use it.
 
 Configuration values are defaults. Precedence is:
 

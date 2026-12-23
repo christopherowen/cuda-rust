@@ -13,12 +13,14 @@
 mod edit;
 mod lexer;
 mod syntax;
+mod version;
 
 pub use edit::{AppliedEdits, EditError, EditMap, EditScript, MapBias};
 pub use lexer::{Token, TokenKind};
 pub use syntax::{
     Coverage, Diagnostic, DiagnosticKind, Scope, ScopeId, Statement, StatementId, StatementKind,
 };
+pub use version::{PtxVersion, PtxVersionParseError};
 
 use std::fmt;
 use std::ops::Range;

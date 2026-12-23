@@ -2410,6 +2410,49 @@ fn short_pointers_config_becomes_the_backend_env() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `ptx-version` becomes `[env] CUDA_OXIDE_PTX_VERSION`; anything but a
+/// `major.minor` string, or a second spelling through `[env]`, is rejected.
+#[test]
+fn ptx_version_config_becomes_the_backend_env() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "cargo_oxide_config_ptx_version_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let cargo_dir = root.join(".cargo");
+    std::fs::create_dir_all(&cargo_dir).unwrap();
+    let config = cargo_dir.join("cuda-oxide.toml");
+    let env_of = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        match inspect_oxide_config(&root) {
+            OxideConfigInspection::Valid { config, .. } => Ok(config.env),
+            OxideConfigInspection::Invalid { errors, .. } => Err(errors),
+            OxideConfigInspection::Missing => panic!("config was written"),
+        }
+    };
+
+    assert_eq!(
+        env_of("ptx-version = \"9.2\"\n").unwrap(),
+        [("CUDA_OXIDE_PTX_VERSION".to_string(), "9.2".to_string())]
+    );
+    for (text, reason) in [
+        ("ptx-version = 9.2\n", "must be a string"),
+        ("ptx-version = \"92\"\n", "invalid PTX version `92`"),
+        (
+            "ptx-version = \"9.2\"\n[env]\nCUDA_OXIDE_PTX_VERSION = \"9.2\"\n",
+            "sets both",
+        ),
+    ] {
+        let errors = env_of(text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains(reason)), "{errors:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// `default-arch` load-time validation must be exactly as permissive as
 /// the consumers: `parse_nvvm_arch` (NVVM path) accepts `sm_XX`,
 /// `compute_XX`, and bare `XX`, so none of those may fail the load.

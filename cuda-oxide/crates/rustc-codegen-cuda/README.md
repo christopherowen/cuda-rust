@@ -113,6 +113,7 @@ These are set automatically by `cargo oxide`. For manual invocations, all four a
 | `CUDA_OXIDE_NO_FMA`                  | Disable FMA contraction (presence only)     |
 | `CUDA_OXIDE_NO_SPILL_WARN`           | Silence the register-spill warning          |
 | `CUDA_OXIDE_NO_SHORT_PTR`            | 64-bit pointers everywhere (presence only)  |
+| `CUDA_OXIDE_PTX_VERSION`             | PTX version of the module header, as `9.2`  |
 
 `CUDA_OXIDE_DEBUG` overrides the DWARF level rustc's `-C debuginfo` would
 imply: `0`/`off`/`none`, `1`/`line`/`lines`/`line-tables`/`line-tables-only`,
@@ -141,6 +142,12 @@ programs need it (OptiX faults on `.local` depots addressed through 32-bit
 registers); `short-pointers = false` in `.cargo/cuda-oxide.toml` sets it.
 NVVM IR/LTOIR output, a libNVVM fallback and the CUTLASS backend refuse it
 with an error.
+
+`CUDA_OXIDE_PTX_VERSION` replaces the `.version` that `llc` wrote, and no other
+byte. It is for `ptx_asm!` instructions of a later PTX ISA than the `llc` in use
+knows. A version lower than `llc`'s, or one that isn't `<major>.<minor>`, is an
+error; `ptx-version = "9.2"` in `.cargo/cuda-oxide.toml` sets it. Routes without
+`llc` don't use it.
 
 `cargo oxide --arch <sm_XX>` sets `CUDA_OXIDE_TARGET`. When it is unset,
 PTX output auto-detects the required target from generated LLVM IR.

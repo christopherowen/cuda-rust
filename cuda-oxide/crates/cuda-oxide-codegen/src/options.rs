@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use ptx_parse::PtxVersion;
 use std::path::PathBuf;
 
 /// Compiler control for materializing semantic IKET annotations.
@@ -100,6 +101,62 @@ impl PtxPointerWidth {
     }
 }
 
+/// The PTX ISA version that the module header is to state
+/// ([`reserved_oxide_symbols::PTX_VERSION_ENV`]), retaining invalid input.
+///
+/// `llc` writes the `.version` that the target and its own instructions need,
+/// and can't write one newer than itself. It passes the text of `ptx_asm!`
+/// through unread, so a module may hold instructions of a later PTX ISA than
+/// its header states, which ptxas and the driver refuse:
+///
+/// ```text
+/// llc 21, sm_121a:  .version 8.8  +  cvt.rn.bf16x2.e2m1x2   (PTX ISA 9.2)
+/// stated as 9.2:    .version 9.2  +  the same text below it
+/// ```
+///
+/// Only the header changes, after `llc`: raising `llc`'s own PTX feature could
+/// change the code it selects. A version lower than `llc`'s is refused. The
+/// routes without `llc` (NVVM IR/LTOIR output, CUTLASS) write no PTX header, so
+/// the setting has no effect there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatedPtxVersion {
+    /// A `major.minor` version.
+    Valid(PtxVersion),
+    /// Raw input retained for a pipeline diagnostic.
+    Invalid(String),
+}
+
+impl StatedPtxVersion {
+    /// Parse once while preserving the original input on failure.
+    pub fn parse(value: String) -> Self {
+        match value.parse() {
+            Ok(version) => Self::Valid(version),
+            Err(_) => Self::Invalid(value),
+        }
+    }
+
+    /// Parse an environment read without silently dropping non-Unicode input.
+    pub fn from_env_value(value: Result<String, std::env::VarError>) -> Option<Self> {
+        match value {
+            Ok(value) => Some(Self::parse(value)),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(value)) => {
+                Some(Self::Invalid(value.to_string_lossy().into_owned()))
+            }
+        }
+    }
+
+    pub(crate) fn as_version(&self) -> Result<PtxVersion, crate::error::PipelineError> {
+        match self {
+            Self::Valid(version) => Ok(*version),
+            Self::Invalid(value) => Err(crate::error::PipelineError::PtxGeneration(format!(
+                "invalid {} `{value}`: expected <major>.<minor>, such as 9.2",
+                reserved_oxide_symbols::PTX_VERSION_ENV
+            ))),
+        }
+    }
+}
+
 /// Explicit backend knobs; replaces every `CUDA_OXIDE_*` env read inside the
 /// backend. `run_pipeline` (mir-importer) builds one from the environment at
 /// its own boundary. The standalone API builds one from typed compile
@@ -130,6 +187,9 @@ pub struct BackendOptions {
     pub no_auto_unroll: bool,
     /// Pointer widths of the produced PTX (`CUDA_OXIDE_NO_SHORT_PTR`).
     pub ptx_pointer_width: PtxPointerWidth,
+    /// PTX ISA version for the module header (`CUDA_OXIDE_PTX_VERSION`);
+    /// `None` keeps the one that `llc` writes.
+    pub ptx_version: Option<StatedPtxVersion>,
     /// Print progress and tool-selection notes to stderr.
     pub verbose: bool,
     /// Explicit `llc` binary (was `CUDA_OXIDE_LLC`).
@@ -166,6 +226,7 @@ impl Default for BackendOptions {
             no_fma: false,
             no_auto_unroll: false,
             ptx_pointer_width: PtxPointerWidth::Short,
+            ptx_version: None,
             verbose: false,
             llc_override: None,
             opt_override: None,
@@ -213,6 +274,9 @@ impl BackendOptions {
             no_auto_unroll: std::env::var_os(mir_transforms::auto_unroll::NO_AUTO_UNROLL_ENV)
                 .is_some(),
             ptx_pointer_width: PtxPointerWidth::from_env(),
+            ptx_version: StatedPtxVersion::from_env_value(std::env::var(
+                reserved_oxide_symbols::PTX_VERSION_ENV,
+            )),
             verbose: std::env::var("CUDA_OXIDE_VERBOSE").is_ok(),
             llc_override: std::env::var("CUDA_OXIDE_LLC").ok().map(PathBuf::from),
             opt_override: std::env::var("CUDA_OXIDE_OPT").ok().map(PathBuf::from),
@@ -226,7 +290,7 @@ impl BackendOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::DeviceArchHint;
+    use super::{DeviceArchHint, PtxVersion, StatedPtxVersion};
 
     #[test]
     fn supplied_device_hint_takes_precedence_over_the_environment() {
@@ -276,6 +340,24 @@ mod tests {
             DeviceArchHint::from_env_value(Ok("sm_120a".to_string())),
             Some(DeviceArchHint::Valid(_))
         ));
+    }
+
+    #[test]
+    fn stated_ptx_version_preserves_invalid_values_and_absence() {
+        assert_eq!(
+            StatedPtxVersion::from_env_value(Err(std::env::VarError::NotPresent)),
+            None
+        );
+        let stated = StatedPtxVersion::from_env_value(Ok("9.2".to_string())).unwrap();
+        assert_eq!(stated.as_version().unwrap(), PtxVersion::new(9, 2));
+        for raw in ["", "92", "9.2.0", "ptx92"] {
+            let stated = StatedPtxVersion::from_env_value(Ok(raw.to_string())).unwrap();
+            let error = stated.as_version().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("CUDA_OXIDE_PTX_VERSION `{raw}`")),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]

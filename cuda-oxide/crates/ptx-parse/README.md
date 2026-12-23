@@ -62,6 +62,9 @@ error: it is how unrecognised syntax keeps its bytes and its spans.
 `coverage()` reports how much of the source was structurally classified.
 `ParseError` is reserved for input the crate cannot index at all.
 
+`PtxVersion` is the typed argument of a `.version` directive. It parses and
+orders `major.minor` pairs, and doesn't know which of them a toolkit supports.
+
 ## Editing
 
 `EditScript` collects `insert`, `delete` and `replace` operations against

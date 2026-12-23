@@ -690,6 +690,7 @@ impl Compiler {
             no_fma: !options.fma_contraction,
             no_auto_unroll: !options.auto_unroll,
             ptx_pointer_width: crate::options::PtxPointerWidth::Short,
+            ptx_version: None,
             verbose: options.verbose,
             llc_override: None,
             opt_override: None,
