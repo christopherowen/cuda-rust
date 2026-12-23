@@ -4,7 +4,7 @@
  */
 
 use crate::backend;
-use reserved_oxide_symbols::{NO_SHORT_PTR_ENV, PTX_VERSION_ENV};
+use reserved_oxide_symbols::{EMBED_ENV, NO_SHORT_PTR_ENV, PTX_VERSION_ENV};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -408,26 +408,39 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
         }
         Err(error) => errors.push(error),
     }
-    // `ptx-version` is sugar for `[env] CUDA_OXIDE_PTX_VERSION`, with the same
+    // `ptx-version` and `embed` are sugar for `[env]` keys too, with the same
     // rule for a second spelling.
-    match optional_config_string(table, "ptx-version", &config_path) {
-        Ok(None) => {}
-        Ok(Some(version)) => {
-            if env.iter().any(|(key, _)| key == PTX_VERSION_ENV) {
-                errors.push(format!(
-                    "cuda-oxide config {} sets both `ptx-version` and `[env] {PTX_VERSION_ENV}`; keep one",
-                    config_path.display()
-                ));
-            } else if let Err(error) = version.parse::<ptx_parse::PtxVersion>() {
-                errors.push(format!(
-                    "cuda-oxide config {} field `ptx-version`: {error}",
-                    config_path.display()
-                ));
-            } else {
-                env.push((PTX_VERSION_ENV.to_string(), version));
+    type Check = fn(&str) -> Result<(), String>;
+    let named_settings: [(&str, &str, Check); 2] = [
+        ("ptx-version", PTX_VERSION_ENV, |value| {
+            let version = value.parse::<ptx_parse::PtxVersion>();
+            version.map(drop).map_err(|error| error.to_string())
+        }),
+        ("embed", EMBED_ENV, |value| {
+            let payloads = value.parse::<cuda_artifact_finalizer::DevicePayloads>();
+            payloads.map(drop).map_err(|error| error.to_string())
+        }),
+    ];
+    for (field, variable, check) in named_settings {
+        match optional_config_string(table, field, &config_path) {
+            Ok(None) => {}
+            Ok(Some(value)) => {
+                if env.iter().any(|(key, _)| key == variable) {
+                    errors.push(format!(
+                        "cuda-oxide config {} sets both `{field}` and `[env] {variable}`; keep one",
+                        config_path.display()
+                    ));
+                } else if let Err(error) = check(&value) {
+                    errors.push(format!(
+                        "cuda-oxide config {} field `{field}`: {error}",
+                        config_path.display()
+                    ));
+                } else {
+                    env.push((variable.to_string(), value));
+                }
             }
+            Err(error) => errors.push(error),
         }
-        Err(error) => errors.push(error),
     }
 
     if !errors.is_empty() {

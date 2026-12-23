@@ -15,6 +15,7 @@ mod entries;
 mod link;
 mod nvvm;
 mod options;
+mod payloads;
 mod provenance;
 mod ptx;
 mod validation;
@@ -29,6 +30,7 @@ pub use link::{LinkReport, LtoLinker};
 pub use nvjitlink_sys::NvJitLinkError;
 pub use nvvm::NvvmCompiler;
 pub use options::{DebugPolicy, FinalizationOptions, FinalizerOutput, NamedInput};
+pub use payloads::{DevicePayloads, DevicePayloadsParseError};
 pub use provenance::{
     MaterializerHandshakeV1, PinnedToolProvenance, ToolFileIdentity, ToolProvenance, recipe_digest,
 };
@@ -73,7 +75,8 @@ pub enum FinalizerError {
     PtxasFailed {
         /// Process exit status.
         status: String,
-        /// Combined standard output and error diagnostics.
+        /// What `ptxas` printed about the refusal. Each message with a line
+        /// number is followed by the kernel or function and the source line.
         diagnostics: String,
     },
 

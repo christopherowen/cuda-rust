@@ -13,7 +13,9 @@ apply whether an artifact is materialized at build time (`cargo oxide build
 finds the toolkit `ptxas` executable, pins and fingerprints it, and assembles
 already-linked PTX without loading libNVVM, nvJitLink, or the CUDA Driver.
 Set `CUDA_OXIDE_PTXAS` to select an explicit executable; otherwise toolkit
-roots and `PATH` are searched.
+roots and `PATH` are searched. When `ptxas` refuses a module, the error has its
+messages, and after each one with a line number the kernel and the text of that
+line.
 
 Keeping that policy in one driverless crate is what lets the two paths agree.
 A rule that lived in the runtime loader alone could not be applied during a
@@ -33,5 +35,6 @@ forces a full rehash on the next build.
 
 Consumers:
 
-- `cargo-oxide` and `rustc-codegen-cuda`, for build-time materialization;
+- `cargo-oxide` and `rustc-codegen-cuda`, for build-time materialization and
+  for the cubins of `CUDA_OXIDE_EMBED`;
 - `cuda-host`, for the runtime path.

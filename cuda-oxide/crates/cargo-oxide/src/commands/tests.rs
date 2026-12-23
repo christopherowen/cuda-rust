@@ -2410,24 +2410,16 @@ fn short_pointers_config_becomes_the_backend_env() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// `ptx-version` becomes `[env] CUDA_OXIDE_PTX_VERSION`; anything but a
-/// `major.minor` string, or a second spelling through `[env]`, is rejected.
+/// `ptx-version` and `embed` become their `[env]` keys; a value that the
+/// backend would refuse, or a second spelling through `[env]`, is rejected.
 #[test]
-fn ptx_version_config_becomes_the_backend_env() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system time before unix epoch")
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "cargo_oxide_config_ptx_version_{}_{}",
-        std::process::id(),
-        unique
-    ));
+fn named_settings_in_the_config_become_the_backend_env() {
+    let root = unique_temp_dir("cargo_oxide_config_named_settings");
     let cargo_dir = root.join(".cargo");
-    std::fs::create_dir_all(&cargo_dir).unwrap();
+    fs::create_dir_all(&cargo_dir).unwrap();
     let config = cargo_dir.join("cuda-oxide.toml");
     let env_of = |text: &str| {
-        std::fs::write(&config, text).unwrap();
+        fs::write(&config, text).unwrap();
         match inspect_oxide_config(&root) {
             OxideConfigInspection::Valid { config, .. } => Ok(config.env),
             OxideConfigInspection::Invalid { errors, .. } => Err(errors),
@@ -2436,8 +2428,11 @@ fn ptx_version_config_becomes_the_backend_env() {
     };
 
     assert_eq!(
-        env_of("ptx-version = \"9.2\"\n").unwrap(),
-        [("CUDA_OXIDE_PTX_VERSION".to_string(), "9.2".to_string())]
+        env_of("ptx-version = \"9.2\"\nembed = \"cubin+ptx\"\n").unwrap(),
+        [
+            ("CUDA_OXIDE_PTX_VERSION".to_string(), "9.2".to_string()),
+            ("CUDA_OXIDE_EMBED".to_string(), "cubin+ptx".to_string()),
+        ]
     );
     for (text, reason) in [
         ("ptx-version = 9.2\n", "must be a string"),
@@ -2446,11 +2441,17 @@ fn ptx_version_config_becomes_the_backend_env() {
             "ptx-version = \"9.2\"\n[env]\nCUDA_OXIDE_PTX_VERSION = \"9.2\"\n",
             "sets both",
         ),
+        ("embed = true\n", "must be a string"),
+        ("embed = \"elf\"\n", "invalid device payload `elf`"),
+        (
+            "embed = \"cubin\"\n[env]\nCUDA_OXIDE_EMBED = \"cubin\"\n",
+            "sets both",
+        ),
     ] {
         let errors = env_of(text).unwrap_err();
         assert!(errors.iter().any(|e| e.contains(reason)), "{errors:?}");
     }
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// `default-arch` load-time validation must be exactly as permissive as
@@ -3839,6 +3840,56 @@ fn passthrough_fingerprint_tracks_explicit_cutlass_library_content() {
     fs::remove_dir_all(&root).unwrap();
 
     assert_ne!(before, after, "same-path compiler replacement must rebuild");
+}
+
+/// The digest of `ptxas` is in the fingerprint when the bundle gets a cubin
+/// from it, and only then. An inherited `CUDA_OXIDE_EMBED` outranks the config.
+#[cfg(unix)]
+#[test]
+fn fingerprint_env_tracks_ptxas_only_for_embedded_cubins() {
+    let root = unique_temp_dir("cargo_oxide_ptxas_fingerprint");
+    fs::create_dir_all(&root).unwrap();
+    let ptxas = root.join("ptxas");
+    let write_ptxas = |comment: &str| {
+        write_tool(
+            &ptxas,
+            &format!("#!/bin/sh\n# {comment}\necho 'NVIDIA (R) Ptx optimizing assembler'\n"),
+        );
+    };
+    let digest = |config_embed: &str, inherited_embed: Option<&str>| {
+        let ctx = test_context(OxideConfig {
+            env: vec![
+                ("CUDA_OXIDE_EMBED".to_string(), config_embed.to_string()),
+                (
+                    "CUDA_OXIDE_PTXAS".to_string(),
+                    ptxas.to_str().unwrap().to_string(),
+                ),
+            ],
+            ..OxideConfig::default()
+        });
+        let mut environment = BTreeMap::new();
+        augment_env_with_ptxas_identity(&ctx, &mut environment, |name| {
+            inherited_embed
+                .filter(|_| name == "CUDA_OXIDE_EMBED")
+                .map(Into::into)
+        });
+        environment
+            .remove(PTXAS_DIGEST_FINGERPRINT_ENV)
+            .map(|digest| String::from_utf8(digest).unwrap())
+    };
+
+    write_ptxas("a");
+    let first = digest("cubin", None).unwrap();
+    assert_eq!(first.len(), 64, "{first}");
+    assert_eq!(digest("cubin+ptx", None).unwrap(), first);
+    assert_eq!(digest("ptx", Some("cubin")).unwrap(), first);
+    assert_eq!(digest("ptx", None), None);
+    assert_eq!(digest("cubin", Some("ptx")), None);
+    write_ptxas("b");
+    assert_ne!(digest("cubin", None).unwrap(), first);
+    fs::remove_file(&ptxas).unwrap();
+    assert_ne!(digest("cubin", None).unwrap(), first);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -85,6 +85,12 @@ pub const NO_SHORT_PTR_ENV: &str = "CUDA_OXIDE_NO_SHORT_PTR";
 /// `.cargo/cuda-oxide.toml` or inherited from the environment.
 pub const PTX_VERSION_ENV: &str = "CUDA_OXIDE_PTX_VERSION";
 
+/// What a bundle holds for device code that `llc` wrote as PTX: `ptx` (the
+/// default), `cubin`, or `cubin+ptx`. With a cubin the build runs `ptxas`. Set
+/// by cargo-oxide from `embed` in `.cargo/cuda-oxide.toml` or inherited from
+/// the environment.
+pub const EMBED_ENV: &str = "CUDA_OXIDE_EMBED";
+
 /// Optional comma-separated filter selecting crates that may own device code.
 pub const DEVICE_CODEGEN_CRATE_ENV: &str = "CUDA_OXIDE_DEVICE_CODEGEN_CRATE";
 

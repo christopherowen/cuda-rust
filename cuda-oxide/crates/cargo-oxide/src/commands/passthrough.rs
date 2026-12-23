@@ -4,10 +4,13 @@
  */
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cutlass_toolchain;
+use cuda_artifact_finalizer::{DevicePayloads, PtxAssembler};
+use reserved_oxide_symbols::EMBED_ENV;
 
 use super::*;
 
@@ -183,9 +186,14 @@ pub(super) const DEVICE_BACKEND_ENV: &str = "CUDA_OXIDE_DEVICE_BACKEND";
 pub(super) const CUTLASS_DIGEST_FINGERPRINT_ENV: &str =
     "CUDA_OXIDE_INTERNAL_CUTLASS_COMPILER_SHA256";
 
-/// Include the selected CUTLASS compiler and its content identity in the
-/// semantic environment seen by Cargo.
-pub(super) fn inherited_process_env_with_cutlass_compiler_identity(
+/// Digest of the `ptxas` that makes the embedded cubins. Only in the
+/// fingerprint; no process gets it.
+pub(super) const PTXAS_DIGEST_FINGERPRINT_ENV: &str = "CUDA_OXIDE_INTERNAL_PTXAS_SHA256";
+
+/// Include the content identity of the tools that make embedded device code
+/// (the selected CUTLASS compiler, `ptxas`) in the semantic environment seen by
+/// Cargo.
+pub(super) fn inherited_process_env_with_tool_identities(
     ctx: &Context,
 ) -> BTreeMap<String, Vec<u8>> {
     let mut inherited = inherited_process_env();
@@ -196,7 +204,37 @@ pub(super) fn inherited_process_env_with_cutlass_compiler_identity(
         &mut inherited,
         inherited_compiler_path.as_deref(),
     );
+    augment_env_with_ptxas_identity(ctx, &mut inherited, |name| std::env::var_os(name));
     inherited
+}
+
+/// When the bundle gets a cubin from `ptxas`, record which `ptxas` the backend
+/// will find, so that another toolkit rebuilds the device code. `get_env` reads
+/// the inherited environment, which project settings don't override.
+pub(super) fn augment_env_with_ptxas_identity(
+    ctx: &Context,
+    inherited: &mut BTreeMap<String, Vec<u8>>,
+    mut get_env: impl FnMut(&str) -> Option<OsString>,
+) {
+    let mut effective =
+        |name: &str| get_env(name).or_else(|| project_config_env(ctx, name).map(OsString::from));
+    // The backend reports a value that names no payload.
+    let runs_ptxas = effective(EMBED_ENV)
+        .and_then(|value| value.to_str()?.parse::<DevicePayloads>().ok())
+        .is_some_and(DevicePayloads::has_cubin);
+    if !runs_ptxas {
+        return;
+    }
+    let digest = match PtxAssembler::discover_with(effective) {
+        Ok(assembler) => assembler
+            .ptxas_digest()
+            .map_or_else(|| "unavailable".to_string(), |digest| digest_hex(&digest)),
+        Err(error) => format!("unavailable:{error}"),
+    };
+    inherited.insert(
+        PTXAS_DIGEST_FINGERPRINT_ENV.to_string(),
+        digest.into_bytes(),
+    );
 }
 
 pub(super) fn augment_env_with_cutlass_compiler_identity(

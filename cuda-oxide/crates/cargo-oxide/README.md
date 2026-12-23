@@ -565,6 +565,7 @@ default-arch = "sm_86"
 extra-rustflags = ["--cfg", "my_device_cfg"]
 short-pointers = false   # OptiX programs; see below
 ptx-version = "9.2"      # `ptx_asm!` newer than llc; see below
+embed = "cubin"          # assemble the PTX in the build; see below
 
 [env]
 MY_BUILD_FLAG = "1"
@@ -669,6 +670,48 @@ r590, 9.2: r595, 9.5: r620).
 
 The setting is for PTX that `llc` writes. NVVM IR/LTOIR output, cubins made from
 it, and the CUTLASS backend have no such header and don't use it.
+
+### Cubins from `ptxas`
+
+By default a program carries PTX, and the driver compiles it when the module is
+loaded. That needs a driver at least as new as the PTX ISA version of the module.
+With
+
+```toml
+embed = "cubin"
+```
+
+(or `CUDA_OXIDE_EMBED=cubin` in the environment; both together in this file are
+a config error) the build runs `ptxas` on the PTX that `llc` wrote and embeds the
+cubin, as nvcc does. The program then contains no PTX. It runs only on the
+architecture it was built for, so pass `--arch` or set `default-arch`.
+
+| `embed`     | The bundle holds                                             |
+|-------------|--------------------------------------------------------------|
+| `ptx`       | the PTX (default)                                            |
+| `cubin`     | the cubin                                                    |
+| `cubin+ptx` | both; the loader takes the cubin, other tools can read the PTX |
+
+- `ptxas` is the one that `CUDA_OXIDE_PTXAS` names, or else that of the toolkit in
+  `CUDA_TOOLKIT_PATH`, `CUDA_HOME` or `CUDA_PATH`, `/usr/local/cuda`, `/opt/cuda`,
+  or `PATH`. Its digest is part of the codegen fingerprint, so another toolkit
+  rebuilds the device code.
+- It gets `--gpu-name=<arch> --fmad=true --verbose`, `--fmad=false` with
+  `--no-fmad`, and `--generate-line-info` or `--device-debug` when the build has
+  device debug information. The optimization level is the default of `ptxas`, as
+  with nvcc. `--verbose` reports registers and spills; a kernel with
+  `#[launch_bounds]` that spills gets a compiler warning.
+- When `ptxas` refuses the module, the build fails with its message, the kernel,
+  and the line of PTX.
+- The same PTX and the same `ptxas` give the same bytes.
+- Generic `#[cuda_module]` kernels need the PTX at run time, because their loader
+  merges the bundles of all crates. `cubin` alone is an error for them.
+
+`--materialize-cubin` is another way to a cubin: it compiles NVVM IR with
+libNVVM and nvJitLink instead of `llc` and `ptxas`, so the machine code differs.
+The two can't be combined. A crate that goes through NVVM IR for another reason
+(`--emit-nvvm-ir`, libdevice math functions) has no PTX to assemble, and `embed`
+with a cubin is an error for it.
 
 Configuration values are defaults. Precedence is:
 

@@ -282,7 +282,15 @@ impl PtxAssembler {
     /// `CUDA_TOOLKIT_PATH`, `CUDA_HOME`, or `CUDA_PATH`, conventional toolkit
     /// roots, then `PATH`.
     pub fn discover() -> Result<Self, FinalizerError> {
-        let (candidates, explicit) = ptxas_candidates(|name| std::env::var_os(name));
+        Self::discover_with(|name| std::env::var_os(name))
+    }
+
+    /// [`Self::discover`] in the environment that `get_env` describes, for a
+    /// parent process that must find the same tool as its child.
+    pub fn discover_with(
+        get_env: impl FnMut(&str) -> Option<OsString>,
+    ) -> Result<Self, FinalizerError> {
+        let (candidates, explicit) = ptxas_candidates(get_env);
         let mut tried = Vec::new();
         let mut first_error = None;
         for (index, path) in candidates.into_iter().enumerate() {
@@ -395,7 +403,7 @@ impl PtxAssembler {
         if !output.status.success() {
             return Err(FinalizerError::PtxasFailed {
                 status: output.status.to_string(),
-                diagnostics,
+                diagnostics: explain_refusal(&diagnostics, &input_path, input.name, logical),
             });
         }
 
@@ -466,6 +474,72 @@ fn combined_diagnostics(output: &Output) -> String {
         diagnostics.push_str(&String::from_utf8_lossy(&output.stderr));
     }
     diagnostics
+}
+
+/// The messages of a failed run as a reader of the PTX needs them.
+///
+/// `ptxas` names a temporary file and a line. This puts `name` in place of the
+/// file, and after each message with a line the kernel or function that the
+/// line belongs to and its text. The statistics that `--verbose` prints for the
+/// kernels compiled before the failure are left out.
+fn explain_refusal(diagnostics: &str, input_path: &Path, name: &str, ptx: &[u8]) -> String {
+    let source = String::from_utf8_lossy(ptx);
+    let document = ptx_parse::Document::parse(&source).ok();
+    let input_path = input_path.to_string_lossy();
+    let mut explained = String::new();
+    let mut in_statistics = false;
+    for line in diagnostics.lines() {
+        in_statistics = line.starts_with("ptxas info")
+            || (in_statistics && line.starts_with(char::is_whitespace));
+        if in_statistics || line.trim().is_empty() {
+            continue;
+        }
+        explained.push_str(&line.replace(input_path.as_ref(), name));
+        explained.push('\n');
+        let Some((offset, text)) = reported_line(line).and_then(|number| nth_line(&source, number))
+        else {
+            continue;
+        };
+        let place = document
+            .as_ref()
+            .and_then(|document| callable_at(document, offset))
+            .unwrap_or_else(|| "outside of a kernel".to_string());
+        explained.push_str(&format!("    {place}: {}\n", text.trim()));
+    }
+    explained
+}
+
+/// The number in `ptxas <file>, line <number>; error   : ...`.
+fn reported_line(message: &str) -> Option<usize> {
+    let (before, _) = message.split_once(';')?;
+    let (_, number) = before.rsplit_once(", line ")?;
+    number.trim().parse().ok()
+}
+
+/// Byte offset of the first character that isn't white space in line `number`,
+/// counted from one, and the line itself.
+fn nth_line(source: &str, number: usize) -> Option<(usize, &str)> {
+    let mut start = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        if index + 1 == number {
+            let indent = line.len() - line.trim_start().len();
+            return Some((start + indent, line));
+        }
+        start += line.len();
+    }
+    None
+}
+
+fn callable_at(document: &ptx_parse::Document<'_>, offset: usize) -> Option<String> {
+    let callable = document
+        .callables()
+        .iter()
+        .find(|callable| callable.span().contains(&offset))?;
+    let kind = match callable.kind() {
+        ptx_parse::CallableKind::Entry => "kernel",
+        ptx_parse::CallableKind::Function => "function",
+    };
+    Some(format!("in {kind} `{}`", callable.name()))
 }
 
 pub(crate) fn ptx_assembly_artifact_digest_parts(
@@ -722,6 +796,63 @@ fi
         ));
     }
 
+    /// The messages are those of ptxas 13.5.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_names_the_kernel_and_the_source_line() {
+        let ptx = b".version 8.8\n.target sm_121a\n.address_size 64\n\
+            .func helper()\n{\n\tbogus.u32 %r1, %r2;\n\tret;\n}\n\
+            .visible .entry first()\n{\n\tret;\n}\n\
+            .visible .entry second()\n{\n\tcvt.rn.bf16x2.e2m1x2 %r1, %r2;\n\tret;\n}\n";
+        let body = r#"
+for input; do :; done
+cat >&2 <<END
+ptxas info    : Compiling entry function 'first' for 'sm_121a'
+ptxas info    : Function properties for first
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas $input, line 1; error   : Something about the header
+ptxas $input, line 6; error   : Not a name of any known instruction: 'bogus'
+ptxas $input, line 15; error   : Feature 'cvt.bf16x2.e2m1x2' requires PTX ISA .version 9.2 or later
+ptxas fatal   : Ptx assembly aborted due to errors
+END
+exit 255"#;
+        let (_directory, path) = fake_ptxas(body, None);
+        let error = PtxAssembler::from_path(path)
+            .unwrap()
+            .assemble_ptx_with_report(NamedInput::new("demo.ptx", ptx), &options())
+            .unwrap_err();
+        let FinalizerError::PtxasFailed {
+            status,
+            diagnostics,
+        } = error
+        else {
+            panic!("unexpected error {error}");
+        };
+        assert!(status.contains("255"), "{status}");
+        assert_eq!(
+            diagnostics,
+            "ptxas demo.ptx, line 1; error   : Something about the header\n\
+             \x20   outside of a kernel: .version 8.8\n\
+             ptxas demo.ptx, line 6; error   : Not a name of any known instruction: 'bogus'\n\
+             \x20   in function `helper`: bogus.u32 %r1, %r2;\n\
+             ptxas demo.ptx, line 15; error   : Feature 'cvt.bf16x2.e2m1x2' requires PTX ISA .version 9.2 or later\n\
+             \x20   in kernel `second`: cvt.rn.bf16x2.e2m1x2 %r1, %r2;\n\
+             ptxas fatal   : Ptx assembly aborted due to errors\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_reads_only_the_environment_that_it_is_given() {
+        let (_directory, path) = successful_fake_ptxas();
+        let assembler = PtxAssembler::discover_with(|name| {
+            (name == "CUDA_OXIDE_PTXAS").then(|| path.clone().into_os_string())
+        })
+        .unwrap();
+        assert_eq!(assembler.ptxas_path(), path);
+        assert!(assembler.ptxas_digest().is_some());
+    }
+
     #[cfg(unix)]
     #[test]
     fn subprocess_route_rejects_an_invalid_cubin() {
@@ -839,6 +970,27 @@ mod live_tests {
             .each_ref()
             .map(|assembler| assembler.assemble_ptx(NamedInput::new("kernel.ptx", PTX), &options));
         assert!(first.unwrap() == second.unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires discoverable CUDA Toolkit ptxas"]
+    fn live_refusal_names_the_kernel() {
+        let ptx = String::from_utf8(PTX.to_vec())
+            .unwrap()
+            .replace("ret;", "not_an_instruction;");
+        let error = PtxAssembler::discover()
+            .unwrap()
+            .assemble_ptx(
+                NamedInput::new("kernel.ptx", ptx.as_bytes()),
+                &FinalizationOptions::new("sm_80".parse().unwrap()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ptxas kernel.ptx, line 7; error"), "{error}");
+        assert!(
+            error.contains("in kernel `kernel`: not_an_instruction;"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -114,6 +114,8 @@ These are set automatically by `cargo oxide`. For manual invocations, all four a
 | `CUDA_OXIDE_NO_SPILL_WARN`           | Silence the register-spill warning          |
 | `CUDA_OXIDE_NO_SHORT_PTR`            | 64-bit pointers everywhere (presence only)  |
 | `CUDA_OXIDE_PTX_VERSION`             | PTX version of the module header, as `9.2`  |
+| `CUDA_OXIDE_EMBED`                   | `ptx` (default), `cubin` or `cubin+ptx`     |
+| `CUDA_OXIDE_PTXAS`                   | `ptxas` for the embedded cubin              |
 
 `CUDA_OXIDE_DEBUG` overrides the DWARF level rustc's `-C debuginfo` would
 imply: `0`/`off`/`none`, `1`/`line`/`lines`/`line-tables`/`line-tables-only`,
@@ -148,6 +150,13 @@ byte. It is for `ptx_asm!` instructions of a later PTX ISA than the `llc` in use
 knows. A version lower than `llc`'s, or one that isn't `<major>.<minor>`, is an
 error; `ptx-version = "9.2"` in `.cargo/cuda-oxide.toml` sets it. Routes without
 `llc` don't use it.
+
+`CUDA_OXIDE_EMBED` says what the bundle holds for device code that `llc` wrote.
+With `cubin` or `cubin+ptx` the backend runs `ptxas` and embeds the cubin, which
+the loader prefers. Without `CUDA_OXIDE_PTXAS` it takes the `ptxas` of the CUDA
+Toolkit. `embed = "cubin"` in `.cargo/cuda-oxide.toml` sets it; the
+[cargo-oxide README](../cargo-oxide/README.md#cubins-from-ptxas) has the details.
+`scripts/check-embedded-cubin.sh` tests it with a real `ptxas`.
 
 `cargo oxide --arch <sm_XX>` sets `CUDA_OXIDE_TARGET`. When it is unset,
 PTX output auto-detects the required target from generated LLVM IR.

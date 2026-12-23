@@ -170,6 +170,10 @@ smoketest *args:
 check-shared-static-names:
     bash scripts/check-shared-static-names.sh
 
+# Check the cubin and PTX that CUDA_OXIDE_EMBED puts into a program, with a real ptxas and no GPU (see scripts/check-embedded-cubin.sh)
+check-embedded-cubin arch="sm_120":
+    bash scripts/check-embedded-cubin.sh {{arch}}
+
 # Schedule-fuzz regression for gemm_sol's TILE_INFO mailbox handshake, gated on sm_100 (see scripts/regress-gemm-sol-schedule.sh --help)
 regress-gemm-sol *args:
     scripts/regress-gemm-sol-schedule.sh {{args}}

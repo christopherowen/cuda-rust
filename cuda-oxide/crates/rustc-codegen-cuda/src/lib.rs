@@ -291,6 +291,7 @@
 //! | `CUDA_OXIDE_CUTLASS_OPT_LEVEL`     | Official compiler level 2 or 3 (default 3) |
 //! | `CUDA_OXIDE_TARGET`               | Override GPU target (e.g., `sm_90a`) |
 //! | `CUDA_OXIDE_DEVICE_CODEGEN_CRATE` | Filter device owner crate names      |
+//! | `CUDA_OXIDE_EMBED`                | `ptx`, `cubin` or `cubin+ptx`        |
 //!
 //! ## Module Structure
 //!
@@ -332,6 +333,7 @@ extern crate rustc_codegen_llvm;
 
 mod collector;
 mod device_codegen;
+mod embed;
 mod generated_intrinsics;
 mod materialize;
 
@@ -737,6 +739,9 @@ impl CodegenBackend for CudaCodegenBackend {
                         "[rustc_codegen_cuda] CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir already produces a final cubin and cannot be combined with cargo oxide --materialize-cubin; choose exactly one cubin producer",
                     );
                 }
+                let payloads = embed::payloads_from_env().unwrap_or_else(|error| {
+                    tcx.dcx().fatal(format!("[rustc_codegen_cuda] {error}"))
+                });
                 if self.config.verbose {
                     eprintln!("[rustc_codegen_cuda] Compiling device code via cuda-oxide...");
                 }
@@ -758,6 +763,12 @@ impl CodegenBackend for CudaCodegenBackend {
                         "[rustc_codegen_cuda] Cannot materialize this device artifact: {error}"
                     ))
                 });
+                embed::validate_collection(
+                    payloads,
+                    materialization_request.is_some(),
+                    collection_result.requires_ptx_bundle_merge,
+                )
+                .unwrap_or_else(|error| tcx.dcx().fatal(format!("[rustc_codegen_cuda] {error}")));
 
                 if self.config.verbose {
                     eprintln!(
@@ -891,6 +902,7 @@ impl CodegenBackend for CudaCodegenBackend {
                                 device_functions,
                                 self.config.device_codegen_crates.is_some(),
                                 materialization_request,
+                                payloads,
                             ) {
                                 Ok(path) => {
                                     if self.config.verbose {
@@ -1039,6 +1051,7 @@ fn write_device_artifact_object(
     functions: &[collector::CollectedFunction<'_>],
     use_target_specific_anchor: bool,
     materialization_request: Option<materialize::MaterializationRequest>,
+    payloads: cuda_artifact_finalizer::DevicePayloads,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let bundle_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
     let expected_kernels = functions
@@ -1056,26 +1069,31 @@ fn write_device_artifact_object(
     if let Some(materialized) = materialized_artifact.as_ref() {
         emit_launch_bounds_spill_warnings(tcx, result, functions, &materialized.resource_usage);
     }
-    let (artifact, was_materialized) = match materialized_artifact.as_ref() {
-        Some(materialized) => (&materialized.artifact, true),
-        None => (artifact, false),
-    };
-    let payload_kind = match artifact.kind {
-        device_codegen::DeviceCodegenArtifactKind::Ptx => oxide_artifacts::ArtifactPayloadKind::Ptx,
-        device_codegen::DeviceCodegenArtifactKind::NvvmIr => {
-            oxide_artifacts::ArtifactPayloadKind::NvvmIr
+    let assembled = embed::assemble(
+        payloads,
+        artifact,
+        &result.target,
+        result.allow_fma_contraction,
+        finalizer_debug_policy(result.debug_kind),
+        &expected_kernels,
+    )?;
+    if let Some(assembled) = assembled.as_ref() {
+        for warning in &assembled.warnings {
+            tcx.dcx().warn(warning.clone());
         }
-        device_codegen::DeviceCodegenArtifactKind::Ltoir => {
-            oxide_artifacts::ArtifactPayloadKind::Ltoir
-        }
-        device_codegen::DeviceCodegenArtifactKind::Cubin => {
-            oxide_artifacts::ArtifactPayloadKind::Cubin
-        }
+        emit_launch_bounds_spill_warnings(tcx, result, functions, &assembled.resource_usage);
+    }
+    let embedded = match (&materialized_artifact, &assembled) {
+        (Some(materialized), _) => vec![&materialized.artifact],
+        (None, Some(assembled)) if payloads.has_ptx() => vec![&assembled.artifact, artifact],
+        (None, Some(assembled)) => vec![&assembled.artifact],
+        (None, None) => vec![artifact],
     };
     // Preserve the actual policy even after IR has become a cubin. Consumers
     // and diagnostics must not mistake `--no-fmad` materialization for a
     // default-policy artifact merely because no compilation remains to do.
-    let carries_compile_policy = was_materialized
+    let carries_compile_policy = materialized_artifact.is_some()
+        || assembled.is_some()
         || matches!(
             artifact.kind,
             device_codegen::DeviceCodegenArtifactKind::NvvmIr
@@ -1087,12 +1105,10 @@ fn write_device_artifact_object(
         carries_compile_policy,
     );
     let mut spec = oxide_artifacts::ArtifactBundleSpec::new(&bundle_name, &result.target)
-        .with_compile_options(compile_options)
-        .with_payload(oxide_artifacts::ArtifactPayloadSpec::new(
-            payload_kind,
-            &artifact.name,
-            &artifact.bytes,
-        ));
+        .with_compile_options(compile_options);
+    for artifact in embedded {
+        spec = spec.with_payload(payload_spec(artifact));
+    }
     for function in functions {
         let kind = if function.is_kernel {
             oxide_artifacts::ArtifactEntryKind::Kernel
@@ -1146,6 +1162,36 @@ fn write_device_artifact_object(
         )?
     };
     write_artifact_object(output_dir, output_name, host_target, &object, "embed")
+}
+
+fn payload_spec(
+    artifact: &device_codegen::DeviceCodegenArtifact,
+) -> oxide_artifacts::ArtifactPayloadSpec<'_> {
+    let kind = match artifact.kind {
+        device_codegen::DeviceCodegenArtifactKind::Ptx => oxide_artifacts::ArtifactPayloadKind::Ptx,
+        device_codegen::DeviceCodegenArtifactKind::NvvmIr => {
+            oxide_artifacts::ArtifactPayloadKind::NvvmIr
+        }
+        device_codegen::DeviceCodegenArtifactKind::Ltoir => {
+            oxide_artifacts::ArtifactPayloadKind::Ltoir
+        }
+        device_codegen::DeviceCodegenArtifactKind::Cubin => {
+            oxide_artifacts::ArtifactPayloadKind::Cubin
+        }
+    };
+    oxide_artifacts::ArtifactPayloadSpec::new(kind, &artifact.name, &artifact.bytes)
+}
+
+fn finalizer_debug_policy(
+    debug_kind: llvm_export::export::DebugKind,
+) -> cuda_artifact_finalizer::DebugPolicy {
+    match debug_kind {
+        llvm_export::export::DebugKind::Off => cuda_artifact_finalizer::DebugPolicy::None,
+        llvm_export::export::DebugKind::LineTables => {
+            cuda_artifact_finalizer::DebugPolicy::LineTables
+        }
+        llvm_export::export::DebugKind::Full => cuda_artifact_finalizer::DebugPolicy::Full,
+    }
 }
 
 /// Collects the link symbol names of `extern "C"` functions declared in this
@@ -1220,13 +1266,7 @@ fn materialize_artifact_for_embedding(
     let Some(request) = request else {
         return Ok(None);
     };
-    let debug_policy = match result.debug_kind {
-        llvm_export::export::DebugKind::Off => cuda_artifact_finalizer::DebugPolicy::None,
-        llvm_export::export::DebugKind::LineTables => {
-            cuda_artifact_finalizer::DebugPolicy::LineTables
-        }
-        llvm_export::export::DebugKind::Full => cuda_artifact_finalizer::DebugPolicy::Full,
-    };
+    let debug_policy = finalizer_debug_policy(result.debug_kind);
     let cubin = match artifact.kind {
         device_codegen::DeviceCodegenArtifactKind::NvvmIr => materialize::nvvm_ir_to_cubin(
             request,
@@ -1711,6 +1751,36 @@ mod tests {
         assert_eq!(
             bundle.entry("helper").map(|entry| entry.kind),
             Some(ArtifactEntryKind::DeviceFunction)
+        );
+    }
+
+    #[test]
+    fn a_bundle_holds_the_cubin_and_its_ptx() {
+        use super::device_codegen::{DeviceCodegenArtifact, DeviceCodegenArtifactKind};
+        use oxide_artifacts::ArtifactPayloadKind;
+
+        let artifact = |kind, name: &str, bytes: &[u8]| DeviceCodegenArtifact {
+            kind,
+            name: name.to_string(),
+            bytes: bytes.to_vec(),
+        };
+        let cubin = artifact(DeviceCodegenArtifactKind::Cubin, "demo.cubin", b"\x7fELF");
+        let ptx = artifact(DeviceCodegenArtifactKind::Ptx, "demo.ptx", b".version 9.2");
+        let blob = oxide_artifacts::build_artifact_blob(
+            &oxide_artifacts::ArtifactBundleSpec::new("demo", "sm_121a")
+                .with_payload(payload_spec(&cubin))
+                .with_payload(payload_spec(&ptx)),
+        )
+        .unwrap();
+        let bundle = oxide_artifacts::parse_artifact_blob(&blob).unwrap();
+        assert_eq!(bundle.payloads.len(), 2);
+        assert_eq!(
+            bundle.payload(ArtifactPayloadKind::Cubin),
+            Some(&cubin.bytes[..])
+        );
+        assert_eq!(
+            bundle.payload(ArtifactPayloadKind::Ptx),
+            Some(&ptx.bytes[..])
         );
     }
 
