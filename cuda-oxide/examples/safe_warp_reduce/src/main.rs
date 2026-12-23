@@ -9,9 +9,11 @@
 //! ```text
 //!   KERNEL 1: `warp_reduce_sum` (1D Warp Butterfly Reduction)
 //!   ─────────────────────────────────────────────────────────────────────────
-//!   • Guard: `out.get_mut(idx)` + host `requires = (data.len() >= out.len())`
+//!   • All 32 lanes reduce, and a lane past the end of `data` puts in a zero.
+//!     Only the write is guarded (`out.get_mut(idx)`).
 //!   • Lean 4 proves: `no_oob_idx(data, out)`, `disjoint_writes(out)`,
-//!                    `writes_all_elems(out)` (erases `data[gid]` bounds check)
+//!                    `writes_all_elems(out)`, and `uniform_barriers`: every
+//!                    lane reaches each shuffle, as PTX `shfl.sync` requires.
 //!
 //!   KERNEL 2: `block_reduce_sum` (2-Phase Shared-Memory Block Reduction)
 //!   ─────────────────────────────────────────────────────────────────────────
@@ -45,22 +47,29 @@ const N: usize = (BLOCK_SIZE * NUM_BLOCKS) as usize;
 mod kernels {
     use super::*;
 
-    /// 1D warp butterfly reduction where every lane loads `data[gid]`, reduces
-    /// across its 32-lane warp via `warp::reduce_sum_f32`, and writes its warp's
-    /// sum to `out[idx]`.
+    /// 1D warp butterfly reduction where every lane loads `data[gid]` (or a zero
+    /// past the end), reduces across its 32-lane warp via `warp::reduce_sum_f32`,
+    /// and writes its warp's sum to `out[idx]`. The reduction stays outside the
+    /// guard of the write, because its shuffles need all 32 lanes.
     #[launch_contract(
         domain = 1,
         block = (256, 1, 1),
         requires = (data.len() >= out.len()),
     )]
-    #[verify(no_oob_idx(data, out), disjoint_writes(out), writes_all_elems(out))]
+    #[verify(
+        no_oob_idx(data, out),
+        disjoint_writes(out),
+        writes_all_elems(out),
+        uniform_barriers
+    )]
     #[kernel]
     pub fn warp_reduce_sum(data: &[f32], mut out: DisjointSlice<f32>) {
         let idx = thread::index_1d();
         let gid = idx.get();
+        let val = if gid < data.len() { data[gid] } else { 0.0 };
+        let sum = warp::reduce_sum_f32(val);
         if let Some(out_elem) = out.get_mut(idx) {
-            let val = data[gid];
-            *out_elem = warp::reduce_sum_f32(val);
+            *out_elem = sum;
         }
     }
 

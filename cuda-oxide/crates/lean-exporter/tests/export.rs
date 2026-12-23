@@ -786,6 +786,7 @@ fn verifies_stage3_warp_and_block_reductions_and_rejects_missing_leader_guard() 
     assert!(warp_lean.contains("theorem verify_no_oob_idx_param0"));
     assert!(warp_lean.contains("theorem verify_disjoint_writes_param1"));
     assert!(warp_lean.contains("theorem verify_writes_all_elems_param1"));
+    assert!(warp_lean.contains("theorem verify_uniform_barriers"));
     lean_exporter::runner::check_generated_lean(&warp_lean, &lean_dir)
         .expect("valid warp_reduce_sum MIR must pass Lean 4 verification");
 
@@ -4895,4 +4896,244 @@ fn verifies_register_mma_and_rejects_partial_warps_and_bad_selectors() {
             "{what}: {error}"
         );
     }
+}
+
+/// Each warp halves its numbers until none of its 32 lanes has one left, and shifts them by one lane each time.
+const VOTE_LOOP: &str = r#"
+builtin.module @vote_loop {
+  ^entry():
+    mir.func @_RNvNtCs1_11cuda_device6helper5slide: builtin.function <(builtin.integer ui32) -> (builtin.integer ui32)>
+      []
+    {
+      ^entry(var: builtin.integer ui32):
+        by = mir.constant () [] [value: builtin.integer <1: ui32>]: <() -> (builtin.integer ui32)>;
+        all_lanes = mir.constant () [] [value: builtin.integer <4294967295: ui32>]: <() -> (builtin.integer ui32)>;
+        mir.goto (var) [^swap] []: <(builtin.integer ui32) -> ()>
+
+      ^swap(sent: builtin.integer ui32):
+        got = nvvm.shfl_sync_down_i32 (all_lanes, sent, by) [] []: <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        mir.return (got) [] []: <(builtin.integer ui32) -> ()>
+    };
+    mir.func @halve_until_all_done: builtin.function <(builtin.integer ui32) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <64: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_uniform_barriers: builtin.string "true"]
+    {
+      ^entry(count: builtin.integer ui32):
+        lane = nvvm.read_ptx_sreg_laneid () [] []: <() -> (builtin.integer ui32)>;
+        mir.goto (lane) [^header] []: <(builtin.integer ui32) -> ()>
+
+      ^header(left: builtin.integer ui32):
+        zero = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;
+        busy = mir.gt (left, zero) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;
+        mask = mir.constant () [] [value: builtin.integer <4294967295: ui32>]: <() -> (builtin.integer ui32)>;
+        go = nvvm.vote_sync_any (mask, busy) [] []: <(builtin.integer ui32, builtin.integer i1) -> (builtin.integer i1)>;
+        mir.cond_br (go) [^body, ^exit] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^body():
+        one = mir.constant () [] [value: builtin.integer <1: ui32>]: <() -> (builtin.integer ui32)>;
+        two = mir.constant () [] [value: builtin.integer <2: ui32>]: <() -> (builtin.integer ui32)>;
+        mask2 = mir.constant () [] [value: builtin.integer <4294967295: ui32>]: <() -> (builtin.integer ui32)>;
+        half = mir.div (left, two) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        next = nvvm.shfl_sync_down_i32 (mask2, half, one) [] []: <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        mir.goto (next) [^header] []: <(builtin.integer ui32) -> ()>
+
+      ^exit():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+
+/// Puts the shuffle of [`VOTE_LOOP`] into a function that the kernel calls.
+const SHUFFLE_IN_A_CALL: (&str, &str) = (
+    "next = nvvm.shfl_sync_down_i32 (mask2, half, one) [] []: <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32)",
+    "next = mir.call (half) [] [callee: builtin.string \"_RNvNtCs1_11cuda_device6helper5slide\"]: <(builtin.integer ui32)",
+);
+
+/// Applies `edits` to [`VOTE_LOOP`]. Each `from` must occur exactly once.
+fn edited_vote_loop(edits: &[(&str, &str)]) -> String {
+    edits.iter().fold(VOTE_LOOP.to_string(), |mir, (from, to)| {
+        assert_eq!(mir.matches(from).count(), 1, "`{from}` must occur once");
+        mir.replacen(from, to, 1)
+    })
+}
+
+#[test]
+fn warp_collectives_require_uniform_barriers_and_an_inlined_body() {
+    const NAME: &str = "halve_until_all_done";
+    let lean =
+        export_named_source(VOTE_LOOP, NAME).expect("transcribes a loop that ends on a vote");
+    assert_eq!(lean.matches("(.cfgNote (.warpVoteSync ").count(), 1);
+    assert_eq!(lean.matches("(.cfgNote (.warpExchange ").count(), 1);
+
+    // Without the clause nothing would check which lanes come, for a vote as for a shuffle or a call of one.
+    let clause = ", verify_uniform_barriers: builtin.string \"true\"";
+    let without_clause = WARP_REDUCE_FIXTURE.replace(clause, "");
+    assert_ne!(without_clause, WARP_REDUCE_FIXTURE);
+    let shuffle = "s16 = nvvm.shfl_sync_bfly_f32 (mask, v0, d16) [] []:";
+    assert_eq!(without_clause.matches(shuffle).count(), 1);
+    let with_vote = format!(
+        "some = nvvm.vote_sync_any (mask, data_ok) [] []: <(builtin.integer ui32, builtin.integer i1) -> (builtin.integer i1)>;\n        {shuffle}"
+    );
+    let with_call = format!(
+        "slid = mir.call (d16) [] [callee: builtin.string \"_RNvNtCs1_11cuda_device6helper5slide\"]: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        {shuffle}"
+    );
+    let start = VOTE_LOOP
+        .find("    mir.func @_RNvNtCs1")
+        .expect("a function");
+    let end = VOTE_LOOP.find("    mir.func @halve").expect("the kernel");
+    let kernel = "    mir.func @warp_reduce_sum:";
+    let without_clause =
+        without_clause.replace(kernel, &format!("{}{kernel}", &VOTE_LOOP[start..end]));
+    for (new, instruction) in [
+        (shuffle, "nvvm.shfl_sync_bfly_f32"),
+        (with_vote.as_str(), "nvvm.vote_sync_any"),
+        (with_call.as_str(), "nvvm.shfl_sync_down_i32"),
+    ] {
+        let error = export_named_source(&without_clause.replace(shuffle, new), "warp_reduce_sum")
+            .expect_err("a warp collective requires uniform_barriers")
+            .to_string();
+        assert!(
+            error.contains(instruction) && error.contains("requires `uniform_barriers`"),
+            "{error}"
+        );
+    }
+
+    // rustc leaves larger library functions as calls. The exporter reads the masks of one without branches.
+    let lean = export_named_source(&edited_vote_loop(&[SHUFFLE_IN_A_CALL]), NAME)
+        .expect("transcribes a call of a function that shuffles");
+    assert_eq!(lean.matches("(.cfgNote (.warpVoteSync ").count(), 1);
+    assert_eq!(lean.matches("(.cfgNote (.warpExchange ").count(), 1);
+
+    // What it cannot read must not go unseen.
+    let way = "mir.goto (var) [^swap] []: <(builtin.integer ui32) -> ()>";
+    let branch = "some = mir.gt (var, by) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;\n        mir.cond_br (some, var) [^swap, ^skip] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 1, 0]]: <(builtin.integer i1, builtin.integer ui32) -> ()>\n\n      ^skip():\n        mir.return (by) [] []: <(builtin.integer ui32) -> ()>";
+    let start = "      ^swap(sent: builtin.integer ui32):\n";
+    let barrier = format!("{start}        nvvm.barrier0 () [] []: <() -> ()>;\n");
+    let swap = "      ^swap(sent: builtin.integer ui32):\n        got = nvvm.shfl_sync_down_i32 (all_lanes, sent, by) [] []: <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32)";
+    let only_barrier = format!(
+        "{barrier}        got = mir.add (sent, by) [] []: <(builtin.integer ui32, builtin.integer ui32)"
+    );
+    let end = "mir.return (got) [] []: <(builtin.integer ui32) -> ()>";
+    let again = "mir.goto (got) [^swap] []: <(builtin.integer ui32) -> ()>";
+    for (edit, what) in [
+        ((way, branch), "a branch"),
+        ((start, barrier.as_str()), "a barrier before a shuffle"),
+        ((swap, only_barrier.as_str()), "a barrier alone"),
+        ((end, again), "a loop"),
+    ] {
+        let error = export_named_source(&edited_vote_loop(&[SHUFFLE_IN_A_CALL, edit]), NAME)
+            .expect_err(what)
+            .to_string();
+        assert!(error.contains("was not inlined"), "{what}: {error}");
+    }
+}
+
+#[test]
+fn verifies_that_all_lanes_reach_each_warp_collective_and_barrier() {
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+    let check = |mir: &str, name: &str| {
+        let lean = export_named_source(mir, name)
+            .unwrap_or_else(|error| panic!("{name} still transcribes: {error}"));
+        lean_exporter::runner::check_generated_lean(&lean, &lean_dir)
+    };
+    let refuse = |mir: &str, name: &str, what: &str| {
+        let error = check(mir, name).expect_err(what).to_string();
+        assert!(
+            error.contains("`uniform_barriers` failed"),
+            "{what}: {error}"
+        );
+    };
+
+    const NAME: &str = "halve_until_all_done";
+    check(VOTE_LOOP, NAME).expect("all lanes leave the loop on the same vote");
+    // A block of 16 threads has one short warp, and its mask must name just those lanes.
+    let block = "reqntid_x: builtin.integer <64: ui32>";
+    let vote_mask = " mask = mir.constant () [] [value: builtin.integer <4294967295: ui32>]";
+    let shuffle_mask = " mask2 = mir.constant () [] [value: builtin.integer <4294967295: ui32>]";
+    let short_mask = |mask: &str| mask.replace("4294967295", "65535");
+    let block_of_16 = (block, "reqntid_x: builtin.integer <16: ui32>");
+    let (short_vote, short_shuffle) = (short_mask(vote_mask), short_mask(shuffle_mask));
+    check(
+        &edited_vote_loop(&[
+            block_of_16,
+            (vote_mask, &short_vote),
+            (shuffle_mask, &short_shuffle),
+        ]),
+        NAME,
+    )
+    .expect("a mask of 16 lanes fits a block of 16 threads");
+
+    check(&edited_vote_loop(&[SHUFFLE_IN_A_CALL]), NAME)
+        .expect("all lanes come to a call of a function that shuffles");
+
+    let body = "      ^body():\n";
+    let barrier = "      ^body():\n        nvvm.barrier0 () [] []: <() -> ()>;\n";
+    let vote = "go = nvvm.vote_sync_any (mask, busy) [] []: <(builtin.integer ui32, builtin.integer i1) -> (builtin.integer i1)>;";
+    let match_any = "alike = nvvm.match_any_sync_i32 (mask, left) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;\n        go = mir.gt (alike, zero) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;";
+    let match_all = match_any.replace("match_any", "match_all");
+    let own_vote = "voted = nvvm.vote_sync_any (mask, busy) [] []: <(builtin.integer ui32, builtin.integer i1) -> (builtin.integer i1)>;\n        go = mir.bitand (voted, busy) [] []: <(builtin.integer i1, builtin.integer i1) -> (builtin.integer i1)>;";
+    check(&edited_vote_loop(&[(vote, &match_all)]), NAME)
+        .expect("`match.all` gives all lanes the same result");
+    for (mir, what) in [
+        (
+            edited_vote_loop(&[(body, barrier)]),
+            "a barrier of the block in a loop that each warp leaves on its own vote",
+        ),
+        (
+            edited_vote_loop(&[(vote, own_vote)]),
+            "a vote in a loop that a lane leaves when its own work is done",
+        ),
+        (
+            edited_vote_loop(&[(vote, match_any)]),
+            "a loop that ends on `match.any`, which differs between lanes",
+        ),
+        (
+            edited_vote_loop(&[(shuffle_mask, &short_shuffle)]),
+            "a shuffle whose mask names 16 of the 32 lanes that execute it",
+        ),
+        (
+            edited_vote_loop(&[(vote_mask, &short_vote)]),
+            "a loop that ends on a vote whose mask leaves lanes out",
+        ),
+        (
+            edited_vote_loop(&[block_of_16]),
+            "a full mask in a block of 16 threads",
+        ),
+        (
+            edited_vote_loop(&[(block, "reqntid_x: builtin.integer <48: ui32>")]),
+            "a full mask in a block of 48 threads",
+        ),
+        (
+            edited_vote_loop(&[("(mask2, half, one)", "(lane, half, one)")]),
+            "a mask that is not a constant",
+        ),
+        (
+            edited_vote_loop(&[SHUFFLE_IN_A_CALL, (vote, own_vote)]),
+            "a call of a function that shuffles, in a loop that a lane leaves when its own work is done",
+        ),
+        (
+            edited_vote_loop(&[
+                SHUFFLE_IN_A_CALL,
+                (
+                    "all_lanes = mir.constant () [] [value: builtin.integer <4294967295: ui32>]",
+                    "all_lanes = mir.constant () [] [value: builtin.integer <65535: ui32>]",
+                ),
+            ]),
+            "a call of a function that shuffles with a mask of 16 lanes",
+        ),
+    ] {
+        refuse(&mir, NAME, what);
+    }
+
+    // A shuffle that only lanes with an element reach, which the exporter accepted without a clause before.
+    let replace = |from: &str, to: &str| {
+        assert_eq!(WARP_REDUCE_FIXTURE.matches(from).count(), 1, "`{from}`");
+        WARP_REDUCE_FIXTURE.replacen(from, to, 1)
+    };
+    refuse(
+        &replace("(data_ok) [^load, ^none]", "(data_ok) [^load, ^exit]"),
+        "warp_reduce_sum",
+        "a reduction after the lanes past the end returned",
+    );
 }

@@ -1067,7 +1067,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
       · rw [if_neg hwc] at hstep ⊢
         injection hstep with hstep; subst hstep
         exact ⟨conc, rfl, hsub⟩
-  | gridDepWait | gridDepTrigger | globalMemAccess | laneMayStop => -- Case 18b'': PDL / global access / lane-stop markers preserve `CtaState`
+  | gridDepWait | gridDepTrigger | globalMemAccess | laneMayStop | warpCollective _ => -- Case 18b'': PDL / global access / lane-stop / warp-collective markers preserve `CtaState`
       dsimp only [stepOp] at hstep ⊢
       injection hstep with hstep; subst hstep
       exact ⟨conc, rfl, hsub⟩

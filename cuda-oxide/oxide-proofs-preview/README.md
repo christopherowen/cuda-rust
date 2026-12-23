@@ -69,8 +69,9 @@ What is a **Verification Condition (`VC`)**? It is the plain `Nat` inequality ex
       │   └── Tactic.lean            `mir_def_sym_table`, `mir_mul_mono`, and `mir_vc`
       ├── ControlFlow/
       │   ├── Lattice.lean           Abstract `CtaState` join/subsumption & `stepOp_mono`
-      │   └── Soundness.lean         `ctaReachable_subsumed`, `uniform_barriers_of_stateMap`,
-      │                              `tmem_lifecycle_of_stateMap`, `writes_on_active_paths_sound`
+      │   ├── Soundness.lean         `ctaReachable_subsumed`, `uniform_barriers_of_stateMap`,
+      │   │                          `tmem_lifecycle_of_stateMap`, `writes_on_active_paths_sound`
+      │   └── LanesMeet.lean         `same_targets_of_lanesMeet`: what `LanesMeet` means for two lanes
       ├── Bounds.lean                Standalone 1D bounds lemmas
       └── Launch.lean                Standalone 1D injectivity & grid-coverage lemmas
 ```
@@ -85,6 +86,8 @@ What is a **Verification Condition (`VC`)**? It is the plain `Nat` inequality ex
 | `writes_all_elems(slice)`    | `Program.MirWritesAllElems`                   | `Program.vcWritesAllElems` + `mir_vc`          |
 | `uniform_barriers`           | `ControlFlow.UniformBarriers`                 | `ControlFlow.uniform_barriers_of_stateMap`     |
 |*(part of it, on `wmma::mma_*`)* | `ControlFlow.RegisterMmaConvergent`        | `ControlFlow.registerMmaConvergent_of_check`   |
+|*(part of it, on barriers)*   | `ControlFlow.LanesMeet`                       | `ControlFlow.lanesMeet_of_check`               |
+|*(part of it, on warp collectives)* | `ControlFlow.WarpLanesMeet`             | `ControlFlow.warpLanesMeet_of_check`           |
 | `tmem_lifecycle`             | `ControlFlow.TmemLifecycle` + `MirNoOobTmem`  | `ControlFlow.tmem_lifecycle_of_stateMap`       |
 |*(auto on `map_shared_rank`)* | `Program.MirNoOobClusterRank`                 | `Program.vcNoOobClusterRank_of_table` + `mir_vc`|
 |*(auto on `mir.assert`)*      | `Program.MirAssertRedundant`                  | `Program.vcAssertRedundant_of_table` + `mir_vc`|

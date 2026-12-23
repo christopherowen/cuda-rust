@@ -521,6 +521,117 @@ theorem registerMmaConvergent_of_check {cfg revCfg : ControlFlowCfg} {reach0 : L
   · exact False.elim (hne (of_decide_eq_true heq))
   · exact not_pathAvoiding_of_certify hcert
 
+/-- Checker for one split of `LanesMeet`: the blocks that lanes can visit between `u` and `m` are closed under
+    edges, and none of them is in `bad` (the `return`s and the targets). -/
+def checkMeetAt (cfg : ControlFlowCfg) (bad : List Nat) (u m : Nat) : Bool :=
+  let n := cfg.blocks.length
+  let next := (cfg.blockAt u).succs.map Prod.snd
+  let between := bfsWaveAvoiding cfg [m] (n + 1) next []
+  let inside := fun w => w == m || Nat.ble n w || between.contains w
+  next.all inside &&
+  between.all fun x => !bad.contains x && ((cfg.blockAt x).succs.all fun (_, w) => inside w)
+
+/-- Soundness of `checkMeetAt`. -/
+theorem meetAt_of_check {cfg : ControlFlowCfg} {targets : List Nat} {u m : Nat}
+    (h : checkMeetAt cfg (returnBlocks cfg ++ targets) u m = true) :
+    MeetAt cfg targets u m := by
+  intro cond w hedge e he
+  replace he : e ∈ returnBlocks cfg ++ targets := List.mem_append.mpr he
+  generalize returnBlocks cfg ++ targets = bad at h he
+  unfold checkMeetAt at h
+  dsimp only at h
+  generalize bfsWaveAvoiding cfg [m] (cfg.blocks.length + 1) ((cfg.blockAt u).succs.map Prod.snd) [] = between at h
+  rcases Bool.and_eq_true_iff.mp h with ⟨hnext, hbetween⟩
+  have hin : ∀ {x : Nat}, (x == m || Nat.ble cfg.blocks.length x || between.contains x) = true →
+      x < cfg.blocks.length → x ∉ [m] → x ∈ between := by
+    intro x hx hlt hne
+    rcases Bool.or_eq_true_iff.mp hx with hx | hmem
+    · rcases Bool.or_eq_true_iff.mp hx with heq | hge
+      · exact absurd (List.mem_singleton.mpr (eq_of_beq heq)) hne
+      · exact absurd (Nat.le_of_ble_eq_true hge) (Nat.not_le.mpr hlt)
+    · exact List.contains_iff_mem.mp hmem
+  have hwalk : ∀ {x y : Nat}, PathAvoiding cfg [m] x y → x ∈ between → y ∈ between := by
+    intro x y hp
+    induction hp with
+    | refl _ _ => exact id
+    | @step x w' y cond' _ _ hedge' hrest ih =>
+        intro hx
+        have hx' := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp hbetween x hx)).2
+        have hw := List.all_eq_true.mp hx' (cond', w') hedge'
+        have hstart : w' < cfg.blocks.length ∧ w' ∉ [m] := by
+          cases hrest with
+          | refl hb ha => exact ⟨hb, ha⟩
+          | step hb ha _ _ => exact ⟨hb, ha⟩
+        exact ih (hin hw hstart.1 hstart.2)
+  intro hp
+  have hstart : w < cfg.blocks.length ∧ w ∉ [m] := by
+    cases hp with
+    | refl hb ha => exact ⟨hb, ha⟩
+    | step hb ha _ _ => exact ⟨hb, ha⟩
+  have hw : w ∈ between :=
+    hin (List.all_eq_true.mp hnext w (List.mem_map.mpr ⟨(cond, w), hedge, rfl⟩)) hstart.1 hstart.2
+  have hgood := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp hbetween e (hwalk hp hw))).1
+  rw [List.contains_iff_mem.mpr he] at hgood
+  contradiction
+
+/-- Checker for `LanesMeet`. One backward walk finds the blocks from which a target can follow. For each split
+    among them, the meeting block is searched in the order in which a forward walk finds the blocks. -/
+def checkLanesMeet (cfg revCfg : ControlFlowCfg) (reach0 rets : List Nat) (uni : Nat → Bool)
+    (targets : List Nat) : Bool :=
+  targets.isEmpty ||
+  let fuel := cfg.blocks.length + 1
+  let before := bfsWaveAvoiding revCfg [] fuel targets []
+  let bad := rets ++ targets
+  validBackwardSuperset cfg [] targets before &&
+  reach0.all fun u =>
+    uni u ||
+    let next := (cfg.blockAt u).succs.map Prod.snd
+    !next.any before.contains ||
+    (bfsWaveAvoiding cfg [] fuel next []).reverse.any (checkMeetAt cfg bad u)
+
+/-- Soundness of `checkLanesMeet`. -/
+theorem lanesMeet_of_check {cfg revCfg : ControlFlowCfg} {reach0 : List Nat} {uni : Nat → Bool}
+    {targets : List Nat} (hfwd0 : validForwardSuperset cfg reach0 = true)
+    (h : checkLanesMeet cfg revCfg reach0 (returnBlocks cfg) uni targets = true) :
+    LanesMeet cfg uni targets := by
+  intro u hp0u hnotUni ⟨cond, w, b, hedge, hb, hpwb⟩
+  unfold checkLanesMeet at h
+  dsimp only at h
+  rcases Bool.or_eq_true_iff.mp h with hemp | h
+  · rw [List.isEmpty_iff.mp hemp] at hb; contradiction
+  · rcases Bool.and_eq_true_iff.mp h with ⟨hbwd, hall⟩
+    have hu := List.all_eq_true.mp hall u
+      (List.contains_iff_mem.mp (mem_forwardSuperset_of_pathAvoiding hfwd0 hp0u))
+    rw [hnotUni, Bool.false_or] at hu
+    rcases Bool.or_eq_true_iff.mp hu with hnone | hmeet
+    · have hw := mem_backwardSuperset_of_pathAvoiding hbwd hpwb hb
+      have hany : (((cfg.blockAt u).succs.map Prod.snd).any fun x =>
+          (bfsWaveAvoiding revCfg [] (cfg.blocks.length + 1) targets []).contains x) = true :=
+        List.any_eq_true.mpr ⟨w, List.mem_map.mpr ⟨(cond, w), hedge, rfl⟩, hw⟩
+      rw [hany] at hnone; contradiction
+    · obtain ⟨m, _, hm⟩ := List.any_eq_true.mp hmeet
+      exact ⟨m, meetAt_of_check hm⟩
+
+/-- Checker for `WarpLanesMeet`. -/
+def checkWarpLanesMeet (cfg revCfg : ControlFlowCfg) (reach0 rets : List Nat) : Bool :=
+  let warp := warpMeetBlocks cfg
+  warp.isEmpty ||
+  (checkLanesMeet cfg revCfg reach0 rets (isWarpUniformSplit cfg) (warp ++ syncBarrierBlocks cfg) &&
+   warp.all fun b => (cfg.blockAt b).ops.all (warpMaskOk cfg))
+
+/-- Soundness of `checkWarpLanesMeet`. -/
+theorem warpLanesMeet_of_check {cfg revCfg : ControlFlowCfg} {reach0 : List Nat}
+    (hfwd0 : validForwardSuperset cfg reach0 = true)
+    (h : checkWarpLanesMeet cfg revCfg reach0 (returnBlocks cfg) = true) :
+    WarpLanesMeet cfg := by
+  intro hne
+  unfold checkWarpLanesMeet at h
+  dsimp only at h
+  rcases Bool.or_eq_true_iff.mp h with hemp | h
+  · exact absurd (List.isEmpty_iff.mp hemp) hne
+  · rcases Bool.and_eq_true_iff.mp h with ⟨hmeet, hmask⟩
+    exact ⟨lanesMeet_of_check hfwd0 hmeet, fun b hb => List.all_eq_true.mp hmask b hb⟩
+
 /-- Check `UniformBarriers cfg` against a precomputed `inv : StateMap` in `O(blocks)` time. -/
 def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
   let revCfg := reverseCfg cfg
@@ -551,6 +662,8 @@ def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
   ((exposedPdlDepBlocks cfg).all fun pBlk =>
     certifyUnreachable cfg (pdlDominatorsFor cfg pBlk) 0 pBlk) &&
   ((registerMmaBlocks cfg).all fun mBlk => checkRegisterMmaAt cfg revCfg reach0 mBlk) &&
+  checkLanesMeet cfg revCfg reach0 rets (isCtaUniformSplit cfg) (syncBarrierBlocks cfg) &&
+  checkWarpLanesMeet cfg revCfg reach0 rets &&
   validMbarArrivalCounts cfg &&
   (!((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) ||
     (validStateMap false cfg inv && checkLoopBackpressure cfg))
@@ -562,7 +675,9 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
   unfold checkUniformBarriersWith at hcheck
   dsimp only at hcheck
   rcases Bool.and_eq_true_iff.mp hcheck with ⟨h012345678, hasync⟩
-  rcases Bool.and_eq_true_iff.mp h012345678 with ⟨h01234567m, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp h012345678 with ⟨h01234567mlw, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp h01234567mlw with ⟨h01234567ml, hwarp⟩
+  rcases Bool.and_eq_true_iff.mp h01234567ml with ⟨h01234567m, hmeet⟩
   rcases Bool.and_eq_true_iff.mp h01234567m with ⟨h01234567, hmma⟩
   rcases Bool.and_eq_true_iff.mp h01234567 with ⟨h0123456, hpdl⟩
   rcases Bool.and_eq_true_iff.mp h0123456 with ⟨h012345, hwsync⟩
@@ -573,7 +688,8 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
   rcases Bool.and_eq_true_iff.mp h01 with ⟨hcntFwd, hsync⟩
   rcases Bool.and_eq_true_iff.mp hcntFwd with ⟨hcnt, hfwd0⟩
   rcases Bool.and_eq_true_iff.mp hcyc with ⟨hhasHdr, hloops⟩
-  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, hmbarCnt, ?_⟩
+  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_,
+    lanesMeet_of_check hfwd0 hmeet, warpLanesMeet_of_check hfwd0 hwarp, hmbarCnt, ?_⟩
   · intro b hb
     have hb_ok := List.all_eq_true.mp hsync b hb
     rcases Bool.and_eq_true_iff.mp hb_ok with ⟨htr, hacyc⟩

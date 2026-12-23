@@ -42,10 +42,12 @@ We do not prove functional correctness or floating-point math formulas. Instead,
 | `disjoint_writes`   | Two different threads never write to the same output slot | Which formula is written (`a - b` vs `+`) |
 | `phase_disjoint_writes` | The same, but a read and a write by two threads of one block may share a slot if `sync_threads()` lies between them | An order between blocks, or between two writes |
 | `writes_all_elems`  | Every output slot is written by a launched thread         | Whether the written value is right        |
-| `uniform_barriers`  | Convergent barriers, warp votes, and CTA-uniform exits; whole warps at each register `mma` | Waiting across different thread blocks |
+| `uniform_barriers`  | All threads of a block meet at each barrier, and all lanes of a warp at each shuffle, vote and reduction; CTA-uniform exits; whole warps at each register `mma` | Waiting across different thread blocks |
 | `tmem_lifecycle`    | Valid `TMEM` bounds, warpgroup slices, and async order    | Floating-point Tensor Core rounding       |
 
 Because shared-memory race checks group accesses by each thread's barrier phase, `no_data_race(TILE)` on a `SharedArray` always requires `uniform_barriers` in the same `#[verify(...)]` attribute.
+
+A `#[verify]` kernel that uses a warp collective needs `uniform_barriers` too, even without a barrier: `warp::shuffle*`, `all`, `any`, `ballot`, `match_*`, `redux_sync_*`, `reduce_*`, `sync_mask` and `elect_sync`. Without it the compiler refuses the kernel. Example 10 below says what it checks.
 
 A kernel that shifts a buffer in place reads a slot in one phase, and another thread of its block writes it in the next. `disjoint_writes` refuses that, since it looks at no barrier. `phase_disjoint_writes(c)` takes it, and needs `uniform_barriers` as well. CUDA orders the accesses of a block's threads to global memory at `__syncthreads()`, and says nothing of the kind about other blocks. So the clause gives no credit across blocks, and two threads still may not write the same slot in any phases. Because another thread may change the slice between two reads, the compiler leaves LLVM's `noalias` off a parameter with this clause, so that a read after the barrier stays a read. A kernel that passes `disjoint_writes` should keep that clause, and with it `noalias`.
 
@@ -740,7 +742,10 @@ $ cargo oxide run safe_gemm_sol_final --arch sm_100a
 ### Example 10: Scoped Atomics & Warp Votes (`safe_atomics`)
 
 Histograms, stream compaction, and sticky fault words intentionally let multiple threads update the same slot through hardware atomics while voting across 32-lane warps:
-- **Warp convergence**: Lean 4 checks that full-warp collectives (`warp::ballot`, `redux`, `match`) execute with all 32 warp lanes converged, rejecting votes hidden inside lane-divergent branches (`if lane == 0`).
+- **Warp convergence**: PTX makes a lane wait at `shfl.sync`, `vote.sync`, `match.sync`, `redux.sync`, `bar.warp.sync` and `elect.sync` for the other lanes of the mask, and leaves the result undefined for a lane that the mask doesn't name. Lean 4 checks that wherever the lanes of a warp can take different ways, they meet again before the next of these instructions, before the next barrier, and before any of them returns. So all lanes run the same ones equally often. A vote inside `if lane == 0`, a shuffle after some lanes returned, and a loop that each lane leaves when its own work is done are rejected.
+- **Masks**: The mask must be a constant that names exactly the lanes that run the instruction: `u32::MAX` when the block has a multiple of 32 threads, and its lowest `N` bits when it has `N < 32` threads. Other blocks can't use a warp collective in a `#[verify]` kernel, and neither can a group of lanes smaller than the warp.
+- **Votes and barriers**: In a one-dimensional block, a branch or loop on the result of `all`, `any`, `ballot`, `redux_sync_*` or `match_all` takes all lanes of the warp the same way, so more collectives may follow in it. Another warp may vote otherwise. So a loop with `sync_threads()` in it must not end on a vote.
+- **Library functions**: `warp::reduce_*` may stay a function call. Lean 4 then gets the masks from its body, which works for a function without branches.
 - **Register `mma`**: `uniform_barriers` also lets a kernel call `wmma::mma_*` with no `unsafe`. Lean 4 checks that the block is whole warps, that no lane can skip the call, return, or trap before it, that it is not in a loop, and that every selector of a block-scaled form is a constant that PTX defines.
 - **Scope-aware `no_data_race`**: `BlockAtomic*` serializes threads inside one block (accepted on `SharedArray` or per-block global partitions, rejected when shared across blocks), while `DeviceAtomic*` and `SystemAtomic*` serialize across the entire grid. Mixing an atomic with a plain read or write in the same step is rejected.
 

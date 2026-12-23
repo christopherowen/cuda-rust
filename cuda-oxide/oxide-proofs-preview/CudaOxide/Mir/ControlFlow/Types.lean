@@ -427,6 +427,9 @@ inductive CfgOp where
   | tmemFenceAfterSync
   /-- Full-warp (`0xFFFF_FFFF`) synchronous warp collective (`vote.sync`, `redux.sync`, `match.sync`, `bar.warp.sync`). -/
   | warpSyncFull
+  /-- Warp shuffle, vote, reduction or match, for which every lane waits until all lanes named in its
+      mask have executed it (`maskOk` = the mask is a constant that names all lanes of every warp). -/
+  | warpCollective (maskOk : Bool)
   /-- Register `mma.sync.aligned`, which all 32 lanes of a warp must execute together
       (`selectorsOk` = every selector operand is a constant that PTX defines). -/
   | registerMma (selectorsOk : Bool)

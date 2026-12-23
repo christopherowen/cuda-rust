@@ -266,7 +266,9 @@ def cfgGuardSummary (cfg : ControlFlowCfg) :
             let r0Av := mkReach 0 [brBlk]
             let rD0Av := mkReach d0 [brBlk]
             let rD1Av := mkReach d1 [brBlk]
-            let hasUnk := c0 == .unknown || c1 == .unknown
+            -- A loop left on a warp vote is treated like one left on an unknown condition: the blocks after
+            -- it carry no guard, because every lane gets there (`NoDivergentBypass` and `LanesMeet` check it).
+            let hasUnk := c0 == .unknown || c1 == .unknown || c0 == .warpUniform || c1 == .warpUniform
             let rD0All := if hasUnk then mkReach d0 [] else []
             let rD1All := if hasUnk then mkReach d1 [] else []
             some (brBlk, g0e, g1e, hasUnk, r0Av, rD0Av, rD1Av, rD0All, rD1All)
@@ -792,7 +794,7 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
         none
       else
         some st
-  | .gridDepWait | .gridDepTrigger | .globalMemAccess | .laneMayStop =>
+  | .gridDepWait | .gridDepTrigger | .globalMemAccess | .laneMayStop | .warpCollective _ =>
       some st
   | .tmemDealloc cols isCg2 =>
       if (isCg2 && cfg.clusterDimX != 2)
@@ -1039,6 +1041,15 @@ def isCtaUniformSplit (cfg : ControlFlowCfg) (u : Nat) : Bool :=
     | .always | .uniform _ | .posLoopExit _ => true
     | _ => false
 
+/-- True when the lanes of each warp that arrive at block `u` together leave it by the same edge: every
+    outgoing edge is CTA-uniform, warp-uniform, or a coordinate guard that never splits a warp. -/
+def isWarpUniformSplit (cfg : ControlFlowCfg) (u : Nat) : Bool :=
+  ((cfg.blockAt u).succs).all fun (bc, _) =>
+    match bc with
+    | .always | .uniform _ | .posLoopExit _ | .warpUniform => true
+    | .coord g => cfg.blockDimY == 1 && !g.hasSubwarpDivergence
+    | _ => false
+
 /-- Build the reversed CFG (`v -> u` for every edge `u -> v` in `cfg`, `u, v < cfg.blocks.length`)
     in a single `O(V + E)` pass for backward reachability walks. -/
 def reverseCfg (cfg : ControlFlowCfg) : ControlFlowCfg :=
@@ -1065,6 +1076,21 @@ def syncBarrierBlocks (cfg : ControlFlowCfg) : List Nat :=
 def warpSyncBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     (cfg.blockAt b).ops.any fun | .warpSyncFull | .syncWarp _ => true | _ => false
+
+/-- Indices of all basic blocks in `cfg` with an instruction at which a lane waits for other lanes of its
+    warp: a shuffle, vote, reduction or match, `bar.warp.sync`, `elect.sync`, or a named barrier. -/
+def warpMeetBlocks (cfg : ControlFlowCfg) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).ops.any fun
+      | .warpCollective _ | .warpSyncFull | .syncWarp _ | .warpElect _ | .namedBarrier _ _ _ => true
+      | _ => false
+
+/-- True when the mask of `op` names the lanes that exist in every warp of the block, and no others.
+    `bar.warp.sync` and `elect.sync` are modelled only with a full mask, so they need whole warps. -/
+def warpMaskOk (cfg : ControlFlowCfg) : CfgOp → Bool
+  | .warpCollective maskOk => maskOk
+  | .syncWarp fullMask | .warpElect fullMask => fullMask && cfg.blockDimX * cfg.blockDimY % 32 == 0
+  | _ => true
 
 /-- Indices of all basic blocks in `cfg` containing a register `mma.sync.aligned`. -/
 def registerMmaBlocks (cfg : ControlFlowCfg) : List Nat :=
@@ -1133,13 +1159,13 @@ def signaledMbarReadyBlocks (cfg : ControlFlowCfg) : List Nat :=
       | _ => none
   raw.filter fun dst => activeGuardAt cfg dst == .tr
 
-/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` / `registerMma` / `namedBarrier` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
+/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / warp collective / `registerMma` / `namedBarrier` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
 def countEffectiveBarriers (cfg : ControlFlowCfg) : Nat :=
   let syncCount := (cfg.blocks.map fun blk =>
     (blk.ops.filter fun
       | .syncThreads | .clusterSync | .clusterArrive _ | .clusterWait _
       | .namedBarrier _ _ _ | .cpAsyncWaitGroup _
-      | .warpSyncFull | .syncWarp _ | .registerMma _ | .gridDepWait | .gridDepTrigger => true
+      | .warpSyncFull | .warpCollective _ | .syncWarp _ | .warpElect _ | .registerMma _ | .gridDepWait | .gridDepTrigger => true
       | _ => false).length).sum
   let sig := signaledBarrierIds cfg
   let mbarCount := (cfg.blocks.flatMap fun blk =>

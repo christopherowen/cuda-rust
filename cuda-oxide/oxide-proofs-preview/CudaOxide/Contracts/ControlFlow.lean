@@ -117,6 +117,52 @@ def NoLaneSkips (cfg : ControlFlowCfg) (target : Nat) : Prop :=
     ∀ ex : Nat, ex ∈ exitBlocks cfg →                       --   for every block `ex` where a thread ends,
       ¬ PathAvoiding cfg [target] u ex                      --   NO path `u ->* ex` bypasses `target`.
 
+/-- All ways that leave block `u` lead through block `m` before they come to a block of `targets` or to
+    `mir.return` (`m` may itself be a target). -/
+def MeetAt (cfg : ControlFlowCfg) (targets : List Nat) (u m : Nat) : Prop :=
+  ∀ (cond : BranchCond) (w : Nat), (cond, w) ∈ (cfg.blockAt u).succs → -- Whichever edge a lane takes from `u`,
+    ∀ e : Nat, e ∈ returnBlocks cfg ∨ e ∈ targets →         --   it comes to no `return` and to no target
+      ¬ PathAvoiding cfg [m] w e                            --   without passing through `m`.
+
+/-- Lanes that take different ways meet again before any of them reaches a block of `targets` or returns.
+
+    `uni u = true` says that lanes which arrive at `u` together leave it by the same edge. Where that is not
+    known, and a target can still follow, there is one block at which all lanes meet again (`MeetAt`). So
+    none of them has passed a target alone or left the kernel, and all of them have come to the same targets,
+    equally often and in the same order (`CudaOxide.Proofs.ControlFlow.same_targets_of_inStep`). Unlike
+    `NoDivergentBypass`, this covers a split at the end of a target's own block and the exits of a loop around
+    it. A way that ends in a trap needs no meeting, because PTX `trap` aborts the launch. -/
+def LanesMeet (cfg : ControlFlowCfg) (uni : Nat → Bool) (targets : List Nat) : Prop :=
+  ∀ u : Nat,
+    PathAvoiding cfg [] 0 u →                               -- For any reachable block `u` (`0 ->* u`),
+    uni u = false →                                         --   at which lanes can part,
+    (∃ (cond : BranchCond) (w b : Nat),                     --   and after which some target `b` can follow,
+      (cond, w) ∈ (cfg.blockAt u).succs ∧ b ∈ targets ∧ PathAvoiding cfg [] w b) →
+    ∃ m : Nat, MeetAt cfg targets u m                       --   there is ONE block `m` where they meet again.
+
+/-- What the PTX ISA requires of the instructions at which a lane waits for other lanes of its warp. The
+    sentences meant are those in the "Description" of each instruction:
+
+    * `shfl.sync`, `vote.sync`, `redux.sync`, `match.sync`: the instruction makes a lane wait for all
+      non-exited lanes of `membermask`, which must execute it with the same qualifiers and the same mask:
+      (1) and (2). `bar.warp.sync` and `elect.sync` say the same of all lanes of the mask, exited or not.
+    * All of them: the behaviour is undefined for a lane that executes the instruction and is not in its
+      `membermask`: (2).
+    * `shfl.sync`: the result is undefined when the source lane is inactive or not in `membermask`: (1), by
+      which no lane of the mask is elsewhere or gone, and (2).
+
+    This is stricter than PTX where it speaks of non-exited lanes: a vote, reduction or match is defined without
+    the lanes that returned, but the model doesn't know which lanes are left, so it refuses that as well.
+
+    `sync_threads()` is among the places where lanes must meet, so that no lane waits at a barrier of the
+    block while another waits at a collective of the warp. -/
+def WarpLanesMeet (cfg : ControlFlowCfg) : Prop :=
+  warpMeetBlocks cfg ≠ [] →
+    LanesMeet cfg (isWarpUniformSplit cfg)                  -- (1) The lanes of a warp come to each collective together,
+      (warpMeetBlocks cfg ++ syncBarrierBlocks cfg) ∧       --     equally often and in the same order, with none gone,
+    (∀ b : Nat, b ∈ warpMeetBlocks cfg →                    -- (2) and its mask is a constant that names exactly the
+      (cfg.blockAt b).ops.all (warpMaskOk cfg) = true)      --     lanes that every warp of the block has.
+
 /-- What PTX requires of a register `mma.sync.aligned` in block `b`: all 32 lanes of every warp execute
     the same instruction with none of them gone, and the selectors of a block-scaled form are defined.
     An `mma` in a loop is refused, because this contract does not count iterations per lane. -/
@@ -132,7 +178,7 @@ def RegisterMmaConvergent (cfg : ControlFlowCfg) (b : Nat) : Prop :=
     | .registerMma selectorsOk => selectorsOk | _ => true) = true
 
 /-- Structural CFG obligations for `uniform_barriers` on a refined `ControlFlowCfg`:
-    at least one barrier synchronizes the kernel, every `sync_threads()` and signaled
+    at least one barrier or warp collective synchronizes the kernel, every `sync_threads()` and signaled
     `mbarrier` wait executes in thread-uniform control flow across all paths from entry `0`
     to `return`, and `mbarrier`/proxy/back-pressure invariants hold. -/
 def UniformBarriersCfg (cfg : ControlFlowCfg) : Prop :=
@@ -164,8 +210,11 @@ def UniformBarriersCfg (cfg : ControlFlowCfg) : Prop :=
     ¬ PathAvoiding cfg (pdlDominatorsFor cfg pBlk) 0 pBlk) ∧ --      access or `trigger_dependents` is dominated from entry `0` by `grid::dependency::wait()`, AND
   (∀ mBlk : Nat, mBlk ∈ registerMmaBlocks cfg →             --   (9) every register `mma.sync.aligned` runs on whole warps
     RegisterMmaConvergent cfg mBlk) ∧                       --       with defined selectors, AND
-  validMbarArrivalCounts cfg = true ∧                       --  (10) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
-  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --  (11) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
+  LanesMeet cfg (isCtaUniformSplit cfg)                     --  (10) all threads of the block come to each `sync_threads()`
+    (syncBarrierBlocks cfg) ∧                               --       equally often and with none gone, AND
+  WarpLanesMeet cfg ∧                                       --  (11) all lanes of a warp come to each warp collective, AND
+  validMbarArrivalCounts cfg = true ∧                       --  (12) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
+  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --  (13) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
     tmemAllocSites cfg = [] →
     SafeCtaExecution false cfg ∧ NoUnbackpressuredLoop cfg) --       `mbarrier` & TMA `S2G` proxy/wait invariants hold on all paths.
 

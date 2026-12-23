@@ -765,9 +765,11 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `phase_disjoint_writes(c)`: like `disjoint_writes(c)`, but a read and a write of one slot by two
 ///   threads of one block may be in different phases (requires `uniform_barriers`)
 /// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
-/// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe, and all 32 lanes of
-///   every warp execute each register `mma` with selectors that PTX defines, so the kernel calls
-///   `wmma::mma_*` without `unsafe`
+/// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe, all threads of a block
+///   come to each barrier equally often, and all lanes that a mask names come to each warp shuffle,
+///   vote and reduction (required when the kernel uses one). All 32 lanes of every warp execute each
+///   register `mma` with selectors that PTX defines, so the kernel calls `wmma::mma_*` without
+///   `unsafe`
 /// - `tmem_lifecycle`: Blackwell `TMEM` bounds, warpgroup slices, and async order
 ///
 /// ```ignore

@@ -56,19 +56,38 @@ def Rhs.isRfSmemPtr (f : MirFunc) (isRfPtr : Nat → Bool) : Rhs → Bool
   | .copy src | .ptrOffset src _ => isRfPtr src
   | _ => false
 
+/-- True when the constant mask `c` names the lanes that exist in every warp of the block, and no others:
+    all 32 lanes when the block is whole warps, or the lanes of its only warp when it is shorter. A mask
+    that is not a constant (`none`) is refused, and so is a block with a short warp after whole ones,
+    because no single constant fits all its warps. -/
+def MirFunc.warpMaskNamesAllLanes (f : MirFunc) (c : Option Nat) : Bool :=
+  let threads := f.blockDimX * f.blockDimY
+  match c with
+  | none => false
+  | some c =>
+      let mask := fastWordMod 32 c
+      if Nat.ble 32 threads then threads % 32 == 0 && mask == 4294967295
+      else mask + 1 == 2 ^ threads
+
 /-- Step `(ok, curUni, curRf)` sequentially across `stmts` under `allowWarpDiv` (`false` = CTA-uniform,
-    `true` = warp-uniform on 1D blocks), returning `NatSet16` directly with zero `.toList` allocation! -/
+    `true` = warp-uniform on 1D blocks), returning `NatSet16` directly with zero `.toList` allocation!
+
+    The result of a vote, reduction or `match.all` (`voteOk`: the statement before was its `.warpVoteSync`
+    with a mask that names all lanes) is warp-uniform, and never CTA-uniform. PTX gives this only to lanes
+    that reach the instruction together, which `UniformBarriersCfg` requires of the same kernel
+    (`LanesMeet` over `warpMeetBlocks`): up to the first collective that a lane misses, every earlier
+    result was the same in all lanes, so the splits on those results kept the lanes together. -/
 def checkExecUniStmtsSet (allowWarpDiv : Bool) (f : MirFunc) (gUni gRf : NatSet16)
     (initTx : NatSet16) (initConsts : Assoc16 Nat)
     (curUni0 curRf0 : NatSet16) (stmts : List Stmt) : Bool × NatSet16 × NatSet16 :=
-  let rec go (curTx : NatSet16) (lConst : List (Nat × Nat)) (curUni curRf : NatSet16) :
+  let rec go (voteOk : Bool) (curTx : NatSet16) (lConst : List (Nat × Nat)) (curUni curRf : NatSet16) :
       List Stmt → Bool × NatSet16 × NatSet16
     | [] => (true, curUni, curRf)
     | stmt :: rest =>
         match stmt with
         | .assign dst rhs =>
             let lkC := fun k => (assocLookup k lConst).orElse fun _ => initConsts.lookup k
-            let uOk := rhs.isUniWith allowWarpDiv f curTx.contains lkC curUni.contains curRf.contains
+            let uOk := voteOk || rhs.isUniWith allowWarpDiv f curTx.contains lkC curUni.contains curRf.contains
             let rOk := rhs.isRfSmemPtr f curRf.contains
             if (gUni.contains dst && !uOk) || (gRf.contains dst && !rOk) then
               (false, NatSet16.empty, NatSet16.empty)
@@ -93,9 +112,12 @@ def checkExecUniStmtsSet (allowWarpDiv : Bool) (f : MirFunc) (gUni gRf : NatSet1
                   match cOpt with | some c => assocSet dst c lConst | none => assocErase dst lConst
               let nextUni := if uOk then curUni.insert dst else curUni.erase dst
               let nextRf := if rOk then curRf.insert dst else curRf.erase dst
-              go nextTx nextC nextUni nextRf rest
-        | _ => go curTx lConst curUni curRf rest
-  go initTx [] curUni0 curRf0 stmts
+              go false nextTx nextC nextUni nextRf rest
+        | .cfgNote (.warpVoteSync m) =>
+            let lkC := fun k => (assocLookup k lConst).orElse fun _ => initConsts.lookup k
+            go (allowWarpDiv && f.warpMaskNamesAllLanes (lkC m)) curTx lConst curUni curRf rest
+        | _ => go false curTx lConst curUni curRf rest
+  go false initTx [] curUni0 curRf0 stmts
 
 /-- List-level wrapper around `checkExecUniStmtsSet`. -/
 def checkExecUniStmtsWith (allowWarpDiv : Bool) (f : MirFunc) (globalUni globalRf : List Nat)

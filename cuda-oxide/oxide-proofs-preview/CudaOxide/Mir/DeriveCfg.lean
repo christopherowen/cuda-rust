@@ -522,7 +522,10 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl hasRelaxedArr hasMma : Bool)
             | .tmemFenceBeforeSync => [.tmemFenceBeforeSync]
             | .tmemFenceAfterSync => [.tmemFenceAfterSync]
             | .warpVoteSync maskVar =>
-                if ((lkC maskVar).getD 0) % 4294967296 == 4294967295 then [.warpSyncFull] else []
+                let ok := f.warpMaskNamesAllLanes (lkC maskVar)
+                if ((lkC maskVar).getD 0) % 4294967296 == 4294967295 then [.warpSyncFull, .warpCollective ok]
+                else [.warpCollective ok]
+            | .warpExchange maskVar => [.warpCollective (f.warpMaskNamesAllLanes (lkC maskVar))]
             | .registerMma selectors =>
                 [.registerMma (selectors.all fun (sel, allowed) =>
                   match lkC sel with

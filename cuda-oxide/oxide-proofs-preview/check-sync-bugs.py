@@ -92,6 +92,13 @@ EXPECTED_PAIRS: dict[str, str] = {
     "ring-shifted-in-place-divergent-barrier": "caught",
     "ring-word-written-in-two-phases": "caught",
     "ring-shifted-in-rounds-with-one-barrier": "caught",
+    # Category 8: Lanes that don't meet at a barrier or a warp collective (6 pairs)
+    "barrier-in-a-loop-that-ends-on-a-warp-vote": "caught",
+    "vote-in-a-loop-that-lanes-leave-apart": "caught",
+    "shuffle-after-lanes-past-the-end-returned": "caught",
+    "shuffle-that-only-even-lanes-reach": "caught",
+    "reduction-mask-names-lanes-that-skip-it": "caught",
+    "shuffle-mask-names-lanes-a-short-block-lacks": "caught",
 }
 
 # Standalone calibration & supplementary bug probes:

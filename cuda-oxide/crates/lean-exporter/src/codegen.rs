@@ -169,6 +169,7 @@ fn format_cfg_note(note: &MirCfgNote) -> String {
         MirCfgNote::TmemFenceBeforeSync => ".tmemFenceBeforeSync".to_string(),
         MirCfgNote::TmemFenceAfterSync => ".tmemFenceAfterSync".to_string(),
         MirCfgNote::WarpVoteSync(mv) => format!("(.warpVoteSync {mv})"),
+        MirCfgNote::WarpExchange(mv) => format!("(.warpExchange {mv})"),
         MirCfgNote::RegisterMma(selectors) => {
             let list = selectors
                 .iter()

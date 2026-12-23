@@ -180,7 +180,7 @@ When you write a kernel *without* `#[verify]` (or use a low-level feature outsid
 |:--------------------------------|:-----------------------------------------------------|:---------------------------------------------------------|
 | Unverified `SharedArray<T, N>`  | `rustc` cannot check 256 threads on `static mut`     | Add `#[verify(no_oob_idx, no_data_race, uniform_barriers)]` |
 | `DynamicSharedArray<T>`         | Size comes from runtime `shared_mem_bytes`           | Match `LaunchConfig` byte size and synchronize phases    |
-| Custom-mask warp shuffles       | Hardware requires lanes in `mask` to be converged    | Prefer full-warp helpers (`u32::MAX`); document masks    |
+| Custom-mask warp shuffles       | Hardware requires lanes in `mask` to be converged    | Prefer full-warp helpers (`u32::MAX`) and add `#[verify(uniform_barriers)]`; document masks |
 | Atomics from raw pointers       | `DeviceAtomicU32::from_ptr` trusts pointer validity  | Ensure pointer is live, aligned, and non-aliasing        |
 | Non-uniform global slot writes  | Leader-only `out.get_unchecked_mut(warp_idx)`        | Document uniqueness or prove with `#[verify]`            |
 | Unverified Hopper/Blackwell ops | Manual proxy fences, `wgmma`, or raw global stores   | Follow PTX ISA ordering or verify TMA/CLC/`tcgen05` in Layer 2 |
@@ -222,6 +222,7 @@ if warp::lane_id() == 0 {
 | `SharedArray` bounds, phase races, and `sync_threads`  | Enforced when annotated with `#[verify(...)]`                  |
 | Async TMA, `mbarrier` rings, 2-CTA DSMEM, `CLC`, `TMEM`| Enforced when annotated with `#[verify(...)]`                  |
 | Optimizer barrier safety (`convergent`)                | Enforced automatically on barriers, fences, and shuffles       |
-| Arbitrary partial warp-shuffle `mask` convergence      | Manual `unsafe` obligation                                     |
+| Lanes that reach a warp shuffle, vote, or reduction    | Enforced in `#[verify]` kernels, which need `uniform_barriers` |
+| Warp-shuffle `mask` that names only some lanes         | Rejected in `#[verify]` kernels; else manual obligation        |
 | Raw pointer arithmetic and `DynamicSharedArray` bounds | Manual `unsafe` obligation                                     |
 | Floating-point rounding and value-level math formulas  | Outside safety scope (test against a reference oracle)         |

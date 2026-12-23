@@ -339,7 +339,7 @@ def stmtUsedVars : Stmt → List Nat
   | .mbarArriveExpectTx _ sv tv _ => [sv, tv]
   | .tmaCopyG2S p _ sv _ _ _ | .clcTryCancel p _ sv _ => [p, sv]
   | .syncWarp (some mv) => [mv]
-  | .cfgNote (.mbarInit _ v) | .cfgNote (.tmaWaitGroupRead v) | .cfgNote (.warpVoteSync v)
+  | .cfgNote (.mbarInit _ v) | .cfgNote (.tmaWaitGroupRead v) | .cfgNote (.warpVoteSync v) | .cfgNote (.warpExchange v)
   | .cfgNote (.warpElect v) | .cfgNote (.namedBarrier _ v _) | .cfgNote (.multicastMask v)
   | .cfgNote (.mbarClusterAddr _ v) | .cfgNote (.cpAsyncWaitGroup v) => [v]
   | .cfgNote (.registerMma selectors) => selectors.map Prod.fst

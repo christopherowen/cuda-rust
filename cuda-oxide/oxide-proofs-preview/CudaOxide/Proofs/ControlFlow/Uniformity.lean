@@ -777,11 +777,11 @@ def simBlockUni (allowWarpDiv : Bool) (f : MirFunc)
     (seedTx : List Nat) (seedC : Assoc16 Nat)
     (curU curR : List Nat) (stmts : List Stmt) :
     List Nat × List Nat × List Nat × List Nat :=
-  let (_, _, bu, br, nu, nr) := stmts.foldl (fun (txs, lConst, badU, badR, uSet, rSet) st =>
+  let (_, _, _, bu, br, nu, nr) := stmts.foldl (fun (voteOk, txs, lConst, badU, badR, uSet, rSet) st =>
     match st with
     | .assign dst rhs =>
         let lkC := fun k => (assocLookup k lConst).orElse fun _ => seedC.lookup k
-        let uOk := rhs.isUniWith allowWarpDiv f txs.contains lkC uSet.contains rSet.contains
+        let uOk := voteOk || rhs.isUniWith allowWarpDiv f txs.contains lkC uSet.contains rSet.contains
         let rOk := rhs.isRfSmemPtr f rSet.contains
         let tOk := match rhs with
           | .sreg .tidX => true
@@ -799,8 +799,12 @@ def simBlockUni (allowWarpDiv : Bool) (f : MirFunc)
         let br := if !rOk && !badR.contains dst then dst :: badR else badR
         let nu := if uOk then uSet.insert dst else uSet.erase dst
         let nr := if rOk then rSet.insert dst else rSet.erase dst
-        (txs', cm', bu, br, nu, nr)
-    | _ => (txs, lConst, badU, badR, uSet, rSet)) (NatSet16.ofList seedTx, [], [], [], NatSet16.ofList curU, NatSet16.ofList curR)
+        (false, txs', cm', bu, br, nu, nr)
+    | .cfgNote (.warpVoteSync m) =>
+        let lkC := fun k => (assocLookup k lConst).orElse fun _ => seedC.lookup k
+        (allowWarpDiv && f.warpMaskNamesAllLanes (lkC m), txs, lConst, badU, badR, uSet, rSet)
+    | _ => (false, txs, lConst, badU, badR, uSet, rSet))
+    (false, NatSet16.ofList seedTx, [], [], [], NatSet16.ofList curU, NatSet16.ofList curR)
   (bu, br, nu.toList, nr.toList)
 
 /-- Monotonic shrink computing `(uniVars, rfPtrs, splitCerts)` over cross-block variables only! -/

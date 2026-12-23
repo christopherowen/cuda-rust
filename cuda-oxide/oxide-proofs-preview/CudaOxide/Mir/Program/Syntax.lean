@@ -202,8 +202,12 @@ inductive MirCfgNote where
   | tmemFenceBeforeSync
   /-- `tcgen05_fence_after_thread_sync()`. -/
   | tmemFenceAfterSync
-  /-- Synchronous warp vote/redux/match collective (`nvvm.vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `maskVar`. -/
+  /-- Synchronous warp collective with `maskVar` that gives all its lanes the same result
+      (`nvvm.vote_sync_*`, `redux_sync_*`, `match_all_sync_*`). The next statement assigns the result. -/
   | warpVoteSync (maskVar : Nat)
+  /-- Synchronous warp collective with `maskVar` whose result differs between lanes
+      (`nvvm.shfl_sync_*`, `match_any_sync_*`). -/
+  | warpExchange (maskVar : Nat)
   /-- Register `mma.sync.aligned`. `selectors` pairs each selector operand of a block-scaled form
       with the values PTX defines for it (empty for forms without selectors). -/
   | registerMma (selectors : List (Nat × List Nat))

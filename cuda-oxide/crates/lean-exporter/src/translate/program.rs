@@ -136,8 +136,12 @@ pub enum MirCfgNote {
     TmemFenceBeforeSync,
     /// `tcgen05_fence_after_thread_sync()`.
     TmemFenceAfterSync,
-    /// Synchronous warp collective (`vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `mask_var`.
+    /// Synchronous warp collective that gives all its lanes the same result (`vote_sync_*`,
+    /// `redux_sync_*`, `match_all_sync_*`), with `mask_var`. The next statement assigns the result.
     WarpVoteSync(usize),
+    /// Synchronous warp collective whose result differs between lanes (`shfl_sync_*`,
+    /// `match_any_sync_*`), with `mask_var`.
+    WarpExchange(usize),
     /// Register `mma.sync.aligned`, with `(selector_var, values PTX defines)` for each selector
     /// operand of a block-scaled form.
     RegisterMma(Vec<(usize, Vec<u64>)>),
@@ -390,6 +394,167 @@ fn is_pure_nvvm_value_op(opid: &str) -> bool {
                 | "nvvm.fma_relu_f16x2"
                 | "nvvm.fma_sat_f16x2"
         )
+}
+
+/// True for an instruction at which a lane waits for the lanes that its mask names.
+fn is_warp_collective(opid: &str) -> bool {
+    matches!(opid, "nvvm.bar_warp_sync" | "nvvm.elect_sync")
+        || [
+            "nvvm.shfl_sync",
+            "nvvm.vote_sync_",
+            "nvvm.redux_sync_",
+            "nvvm.match_any_sync_",
+            "nvvm.match_all_sync_",
+        ]
+        .iter()
+        .any(|prefix| opid.starts_with(prefix))
+}
+
+/// True for a barrier of the block or cluster, and for a register `mma`, which all lanes must run too.
+fn is_block_meeting(opid: &str) -> bool {
+    opid.starts_with("nvvm.barrier")
+        || matches!(
+            opid,
+            "nvvm.cluster_sync" | "nvvm.cluster_barrier" | "nvvm.register_mma"
+        )
+}
+
+/// The first warp collective or barrier in the body of `callee`, or in a function that it calls.
+///
+/// `functions` maps the symbols of the kernel's module to their operations. A callee that isn't there has
+/// no body to look into, so only its name can tell: the warp functions of `cuda_device` that aren't inlined
+/// are collectives, except those that only read a register.
+fn hidden_collective(
+    ctx: &Context,
+    functions: &HashMap<String, Ptr<Operation>>,
+    callee: &str,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    if !seen.insert(callee.to_string()) {
+        return None;
+    }
+    let Some(&function) = functions.get(callee) else {
+        let in_warp_module = callee.contains("11cuda_device4warp")
+            || callee.starts_with("cuda_device::warp::")
+            || callee.starts_with("cuda_device__warp__");
+        let reads_a_register = ["lane_id", "warp_id", "lanemask_", "active_mask"]
+            .iter()
+            .any(|name| callee.contains(name));
+        return (in_warp_module && !reads_a_register).then(|| "a warp collective".to_string());
+    };
+    let function = function.deref(ctx);
+    for region in function.regions() {
+        for block in region.deref(ctx).iter(ctx) {
+            for op_ptr in block.deref(ctx).iter(ctx) {
+                let opid = op_name(ctx, op_ptr);
+                if is_warp_collective(&opid) || is_block_meeting(&opid) {
+                    return Some(format!("`{opid}`"));
+                }
+                if opid == "mir.call"
+                    && let Some(next) = get_string_attr(&op_ptr.deref(ctx).attributes, "callee")
+                    && let Some(found) = hidden_collective(ctx, functions, &next, seen)
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The masks of the warp collectives that a call of `callee` runs, each once, or `None` when some lane
+/// could run others than its neighbour does.
+///
+/// `warp::reduce_max_f32` and its like stay calls, because rustc inlines by size and not only by attribute.
+/// Their bodies have one way from entry to return, so all lanes that make the call together run the same
+/// collectives in the same order, and the call stands for these at its place in the kernel. A body with a
+/// branch, a loop, a recursion or a barrier has no such reading here. A mask that isn't a constant of the
+/// body or of the call (`arguments`) is a `None` in the list, which Lean refuses like one in the kernel.
+fn collectives_of_call(
+    ctx: &Context,
+    functions: &HashMap<String, Ptr<Operation>>,
+    callee: &str,
+    arguments: &[Option<u128>],
+    callers: &mut Vec<String>,
+) -> Option<Vec<Option<u128>>> {
+    let mut masks = Vec::new();
+    if hidden_collective(ctx, functions, callee, &mut HashSet::new()).is_none() {
+        return Some(masks);
+    }
+    let function = functions.get(callee)?.deref(ctx);
+    if callers.iter().any(|caller| caller == callee) || function.regions().count() != 1 {
+        return None;
+    }
+    callers.push(callee.to_string());
+    let mut block = function.get_region(0).deref(ctx).iter(ctx).next()?;
+    let mut incoming = arguments.to_vec();
+    let mut constants: HashMap<Value, u128> = HashMap::new();
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(block) {
+            return None;
+        }
+        for (index, value) in incoming.iter().enumerate() {
+            if let Some(value) = value
+                && index < block.deref(ctx).get_num_arguments()
+            {
+                constants.insert(block.deref(ctx).get_argument(index), *value);
+            }
+        }
+        let mut next = None;
+        let mut returns = false;
+        for op_ptr in block.deref(ctx).iter(ctx) {
+            let opid = op_name(ctx, op_ptr);
+            let op = op_ptr.deref(ctx);
+            let known = |value: Value| constants.get(&value).copied();
+            if matches!(opid.as_str(), "mir.constant" | "builtin.constant") {
+                if let Some((_, value)) = decode_int_constant(&op, &opid) {
+                    constants.insert(op.get_result(0), value);
+                }
+            } else if is_warp_collective(&opid) {
+                let mask = known(op.get_operand(0));
+                if !masks.contains(&mask) {
+                    masks.push(mask);
+                }
+            } else if is_block_meeting(&opid) {
+                return None;
+            } else if opid == "mir.call" {
+                let name = get_string_attr(&op.attributes, "callee")?;
+                let passed: Vec<_> = op.operands().map(known).collect();
+                for mask in collectives_of_call(ctx, functions, &name, &passed, callers)? {
+                    if !masks.contains(&mask) {
+                        masks.push(mask);
+                    }
+                }
+            } else if opid == "mir.goto" && op.get_num_successors() == 1 {
+                next = Some((op.get_successor(0), op.operands().map(known).collect()));
+            } else if opid == "mir.return" {
+                returns = true;
+            } else if op.get_num_successors() != 0 {
+                return None;
+            }
+        }
+        match next {
+            Some((successor, passed)) => (block, incoming) = (successor, passed),
+            None if returns => break,
+            None => return None,
+        }
+    }
+    callers.pop();
+    Some(masks)
+}
+
+/// The functions of the module that contains `function`, by symbol name.
+fn module_functions(ctx: &Context, function: Ptr<Operation>) -> HashMap<String, Ptr<Operation>> {
+    let mut functions = HashMap::new();
+    if let Some(block) = function.deref(ctx).get_parent_block() {
+        for op_ptr in block.deref(ctx).iter(ctx) {
+            if let Ok(name) = symbol_name(ctx, op_ptr) {
+                functions.insert(name, op_ptr);
+            }
+        }
+    }
+    functions
 }
 
 /// Selector operands of a register `mma`, as `(operand index, values PTX defines)`.
@@ -1259,17 +1424,13 @@ pub(super) fn translate_mir_program(
                         | "mir.construct_array"
                         | "mir.construct_enum"
                         | "mir.insert_field"
-                        | "nvvm.bar_warp_sync"
                         | "nvvm.mapa_shared_cluster"
                 )
                 || name.starts_with("nvvm.mbarrier_")
                 || name.starts_with("nvvm.cp_async_bulk")
                 || name.starts_with("nvvm.clc_try_cancel")
                 || name.starts_with("nvvm.tcgen05_")
-                || name.starts_with("nvvm.vote_sync_")
-                || name.starts_with("nvvm.redux_sync_")
-                || name.starts_with("nvvm.match_any_sync_")
-                || name.starts_with("nvvm.match_all_sync_");
+                || is_warp_collective(&name);
             let promotes_rhs_operand = name == "mir.store"
                 || (name == "mir.ptr_offset"
                     && op.get_num_operands() >= 2
@@ -1368,6 +1529,7 @@ pub(super) fn translate_mir_program(
     let mut next_assert_id = 0usize;
     let mut ptr_assert_map: HashMap<Value, (usize, Ptr<Operation>)> = HashMap::new();
     let mut candidate_asserts: Vec<(usize, Ptr<Operation>)> = Vec::new();
+    let module_functions = module_functions(ctx, function);
     let has_register_mma = rpo_old.iter().any(|&old_idx| {
         graph.blocks[old_idx]
             .deref(ctx)
@@ -1501,6 +1663,12 @@ pub(super) fn translate_mir_program(
                 ));
             }
 
+            if is_warp_collective(&opid) && !spec.uniform_barriers {
+                return Err(reject(
+                    &opid,
+                    "a warp collective (`warp::shuffle*`, `redux_sync_*`, `all`, `any`, `ballot`, `match_*`, `sync_mask`, `elect_sync`) in a #[verify] kernel requires `uniform_barriers`, which checks that every lane named in its mask reaches it",
+                ));
+            }
             match opid.as_str() {
                 "mir.storage_live" | "mir.storage_dead" | "mir.dbg_value" | "mir.dbg_declare"
                 | "mir.nop" | "mir.unroll_hint" | "mir.nounroll_hint" | "nvvm.atomic_fence" => {}
@@ -3063,6 +3231,45 @@ pub(super) fn translate_mir_program(
                             ),
                         ));
                     }
+                    if let Some(found) =
+                        hidden_collective(ctx, &module_functions, &callee, &mut HashSet::new())
+                    {
+                        if !spec.uniform_barriers {
+                            return Err(reject(
+                                "mir.call",
+                                format!(
+                                    "the function `{callee}` contains {found}, which in a #[verify] kernel requires `uniform_barriers`: it checks that every lane which must take part reaches it"
+                                ),
+                            ));
+                        }
+                        let passed: Vec<_> = op
+                            .operands()
+                            .map(|value| const_u128_vals.get(&value).copied())
+                            .collect();
+                        let Some(masks) = collectives_of_call(
+                            ctx,
+                            &module_functions,
+                            &callee,
+                            &passed,
+                            &mut Vec::new(),
+                        ) else {
+                            return Err(reject(
+                                "mir.call",
+                                format!(
+                                    "the function `{callee}` contains {found} and was not inlined into the verified kernel, and `uniform_barriers` only looks into a function that has no branches and no barrier; write it in the kernel or with `macro_rules!`"
+                                ),
+                            ));
+                        };
+                        for mask in masks {
+                            let mask_vid = next_var_id;
+                            next_var_id += 1;
+                            stmts.push(MirStmt::Assign(
+                                mask_vid,
+                                mask.map_or(MirRhs::OpaqueVal, |mask| MirRhs::ConstInt(32, mask)),
+                            ));
+                            stmts.push(MirStmt::CfgNote(MirCfgNote::WarpExchange(mask_vid)));
+                        }
+                    }
                     // The callee's body is not modeled. Unless it is a pure scalar operation, it may
                     // trap or not return, which a register `mma` after it could not tolerate.
                     let is_thread_id = is_cuda_dev
@@ -4110,9 +4317,15 @@ pub(super) fn translate_mir_program(
                         }
                     }
                     let mask_v = op.get_operand(0);
-                    if !opid.starts_with("nvvm.shfl_sync") {
-                        stmts.push(MirStmt::CfgNote(MirCfgNote::WarpVoteSync(val_ids[&mask_v])));
-                    }
+                    // A shuffle gives each lane the number of another lane, and `match.any` the lanes that
+                    // have its own number. The others give all lanes of the mask the same result.
+                    let differs = opid.starts_with("nvvm.shfl_sync")
+                        || opid.starts_with("nvvm.match_any_sync_");
+                    stmts.push(MirStmt::CfgNote(if differs {
+                        MirCfgNote::WarpExchange(val_ids[&mask_v])
+                    } else {
+                        MirCfgNote::WarpVoteSync(val_ids[&mask_v])
+                    }));
                     let res = op.get_result(0);
                     stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
                 }
@@ -4410,6 +4623,7 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             MirCfgNote::MbarInit(_, r)
             | MirCfgNote::TmaWaitGroupRead(r)
             | MirCfgNote::WarpVoteSync(r)
+            | MirCfgNote::WarpExchange(r)
             | MirCfgNote::WarpElect(r)
             | MirCfgNote::NamedBarrier(_, r, _)
             | MirCfgNote::MulticastMask(r)

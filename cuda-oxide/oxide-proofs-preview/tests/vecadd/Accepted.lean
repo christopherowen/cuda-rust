@@ -356,6 +356,22 @@ theorem warp_vote_convergent : ControlFlow.UniformBarriersCfg warpVoteConvergent
   CudaOxide.Proofs.ControlFlow.uniform_barriers_cfg_of_stateMap
     (inv := CudaOxide.Proofs.ControlFlow.inferStateMap warpVoteConvergentCfg) (by decide)
 
+/-- A loop with a vote and a shuffle (`CfgOp.warpCollective true`) that all lanes of a warp leave on the same vote
+    satisfies `UniformBarriersCfg`, with a lane-dependent `if` inside, whose ways meet before the shuffle, and a
+    barrier of the block after it. -/
+def warpVoteLoopCfg : ControlFlow.ControlFlowCfg :=
+  { blockDimX := 256, blockDimY := 1, numShared := 0, numBarriers := 0
+  , blocks := [
+      { ops := [.warpSyncFull, .warpCollective true], succs := [(.warpUniform, 1), (.warpUniform, 4)] },
+      { succs := [(.unknown, 2), (.unknown, 3)] },
+      { ops := [.globalMemAccess], succs := [(.always, 3)] },
+      { ops := [.warpCollective true], succs := [(.always, 0)] },
+      { ops := [.syncThreads], isReturn := true } ] }
+
+theorem warp_vote_loop : ControlFlow.UniformBarriersCfg warpVoteLoopCfg :=
+  CudaOxide.Proofs.ControlFlow.uniform_barriers_cfg_of_stateMap
+    (inv := CudaOxide.Proofs.ControlFlow.inferStateMap warpVoteLoopCfg) (by decide)
+
 /-- A register `mma` with defined selectors (`CfgOp.registerMma true`) that all lanes reach satisfies
     `UniformBarriersCfg`. The lane-dependent `if` before it fills registers, and both sides meet again. -/
 def registerMmaConvergentCfg : ControlFlow.ControlFlowCfg :=
@@ -421,6 +437,9 @@ end GlobalDeviceAtomicCounter
 #print axioms uniform_early_return_before_sync
 #print axioms BoolAndStridedLoop.strided_bool_loop_no_oob
 #print axioms warp_vote_convergent
+#print axioms warp_vote_loop
+#print axioms CudaOxide.Proofs.ControlFlow.uniform_barriers_cfg_of_stateMap
+#print axioms CudaOxide.Proofs.ControlFlow.same_targets_of_lanesMeet
 #print axioms GlobalDeviceAtomicCounter.atomic_counter_no_oob
 #print axioms GlobalDeviceAtomicCounter.atomic_counter_no_race
 #print axioms CudaOxide.Proofs.Program.vcNoGlobalRace_of_table
