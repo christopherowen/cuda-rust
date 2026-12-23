@@ -151,7 +151,9 @@ pub fn load_all_ptx_bundles_merged(
 /// Merge the PTX payloads of `bundles`, in iteration order, into one PTX
 /// module string: the first PTX bundle keeps its `.version` / `.target` /
 /// `.address_size` header directives, every later one contributes its body
-/// with those directives stripped. Bundles without a PTX payload are skipped.
+/// with those directives stripped. The `.version` that stays is raised to the
+/// latest of all bundles, or instructions of a later bundle could need more
+/// than the module states. Bundles without a PTX payload are skipped.
 ///
 /// This is the pure half of [`load_all_ptx_bundles_merged`], exposed so tests
 /// and examples can check order-dependent merge properties: module-scope
@@ -160,6 +162,11 @@ pub fn load_all_ptx_bundles_merged(
 pub fn merge_ptx_bundles<'a>(
     bundles: impl IntoIterator<Item = &'a OwnedArtifactBundle>,
 ) -> Result<String, EmbeddedModuleError> {
+    let bundles: Vec<_> = bundles.into_iter().collect();
+    let latest_version = bundles
+        .iter()
+        .filter_map(|bundle| header_version(bundle.payload(ArtifactPayloadKind::Ptx)?))
+        .max();
     let mut merged = String::new();
     let mut found_any = false;
 
@@ -186,6 +193,7 @@ pub fn merge_ptx_bundles<'a>(
             let (body, max_file_index, sections) = prepare_bundle_body_with_functions(
                 ptx_str,
                 strip_headers,
+                latest_version,
                 bundle_file_offset,
                 bundle_index,
                 &mut seen_functions,
@@ -254,6 +262,19 @@ pub fn merge_ptx_bundles<'a>(
     Ok(merged)
 }
 
+/// The version in a PTX module's header, without parsing the module. The
+/// directive stands before all code, so this ends in the first few lines.
+fn header_version(ptx: &[u8]) -> Option<ptx_parse::PtxVersion> {
+    std::str::from_utf8(ptx)
+        .ok()?
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(".version"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// Single-bundle test wrapper around [`prepare_bundle_body_with_functions`]
 /// that starts with an empty seen-function set at bundle index zero.
 #[cfg(test)]
@@ -266,6 +287,7 @@ fn prepare_bundle_body(
     let (body, max_file_index, sections) = prepare_bundle_body_with_functions(
         ptx,
         strip_headers,
+        None,
         file_index_offset,
         0,
         &mut seen_functions,
@@ -285,13 +307,15 @@ fn prepare_bundle_body(
     Ok((full, max_file_index))
 }
 
-/// Strip repeated headers, disambiguate colliding helper `.func` symbols and
+/// Strip repeated headers (or raise the kept `.version` to `latest_version`),
+/// disambiguate colliding helper `.func` symbols and
 /// per-bundle labels/local depots, extract `.section` blocks for module-level
 /// coalescing, and shift debug indices past the previous bundles.
 #[allow(clippy::type_complexity)]
 fn prepare_bundle_body_with_functions(
     ptx: &str,
     strip_headers: bool,
+    latest_version: Option<ptx_parse::PtxVersion>,
     file_index_offset: u64,
     bundle_index: usize,
     seen_functions: &mut std::collections::HashSet<String>,
@@ -371,6 +395,16 @@ fn prepare_bundle_body_with_functions(
                 edits
                     .delete(directive.line_span())
                     .map_err(|error| error.to_string())?;
+            }
+            ".version" => {
+                if let Ok(stated) = directive.arguments().parse::<ptx_parse::PtxVersion>()
+                    && let Some(latest) = latest_version
+                    && stated < latest
+                {
+                    edits
+                        .replace(directive.arguments_span(), latest.to_string())
+                        .map_err(|error| error.to_string())?;
+                }
             }
             ".file" | ".loc" => {
                 let span = directive.arguments_span();
@@ -758,6 +792,28 @@ mod tests {
             merge_ptx_bundles([&skipped]),
             Err(EmbeddedModuleError::NoModules)
         ));
+    }
+
+    /// Every bundle's instructions end up under one `.version`, so that has to
+    /// be the latest one, whichever bundle comes first.
+    #[test]
+    fn merged_module_states_the_latest_version_of_its_bundles() {
+        let bundle = |name: &str, version: &str| {
+            ptx_bundle(
+                name,
+                &format!(
+                    "// .version 9.9\n.version {version}\n.target sm_121a\n.address_size 64\n.visible .entry {name}() {{ ret; }}\n"
+                ),
+            )
+        };
+        let (old, new) = (bundle("old", "8.8"), bundle("new", "9.2"));
+        for order in [[&old, &new], [&new, &old]] {
+            let merged = merge_ptx_bundles(order).unwrap();
+            assert_eq!(merged.matches("\n.version ").count(), 1, "{merged}");
+            assert!(merged.contains("\n.version 9.2\n"), "{merged}");
+        }
+        let alone = merge_ptx_bundles([&old]).unwrap();
+        assert!(alone.contains("\n.version 8.8\n"), "{alone}");
     }
 
     #[test]
