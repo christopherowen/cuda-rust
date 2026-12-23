@@ -85,6 +85,8 @@ EXPECTED_PAIRS: dict[str, str] = {
     "named-barrier-aligned-under-divergent-rendezvous": "caught",
     "tmem-dealloc-teardown-sync-in-sibling-branch": "caught",
     "pdl-bias-read-before-griddepcontrol-wait": "caught",
+    # Category 7: Global slices (1 pair)
+    "record-digits-share-a-stride": "caught",
 }
 
 # Standalone calibration & supplementary bug probes:

@@ -699,6 +699,101 @@ elab "mir_word_mod" : tactic => withMainContext do
 /-- Classical double-negation elimination as an unconditional equality for `simp only` (`0` typeclass search). -/
 theorem prop_not_not (p : Prop) : (¬¬p) = p := propext Classical.not_not
 
+/-- Digits are unique: `x * c + a = y * c + b` with both remainders below `c` splits into `x = y` and `a = b`. -/
+theorem digit_eq_of_lt {l r x y a b c : Nat} (hl : l = x * c + a) (hr : r = y * c + b)
+    (h : l = r) (ha : a < c) (hb : b < c) : x = y ∧ a = b := by
+  subst hl hr
+  have hc : 0 < c := Nat.lt_of_le_of_lt (Nat.zero_le a) ha
+  have hq : ∀ z d : Nat, d < c → (z * c + d) / c = z := fun z d hd => by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ hc, Nat.div_eq_of_lt hd, Nat.zero_add]
+  have hxy : x = y := by rw [← hq x a ha, h, hq y b hb]
+  subst hxy
+  exact ⟨rfl, Nat.add_left_cancel h⟩
+
+open Lean Elab Tactic Meta in
+/-- Splits index collisions `x * c + a = y * c + b` into their digits `x = y` and `a = b`, for a literal
+    stride `c` that `omega` proves to exceed both remainders. `omega` has no dark shadows, so it cannot
+    exclude a fractional `x - y` by itself: with `e < 64`, it leaves `x * 1088 + (1024 + e) =
+    y * 1088 + (e * 16 + lane)` open for `lane < 16`. Every step replaces an equation by two shorter ones
+    that together imply it. Fails if there is nothing to split. -/
+elab "mir_split_digits" : tactic => do
+  let lit (e : Expr) : Option Nat := e.nat?.orElse fun _ => e.rawNatLit?
+  let rec summands : Expr → List (Expr × Nat)             -- Flatten a sum into `(value, literal factor)` summands
+    | e@(.app (.app (.app (.app (.app (.app (.const f _) _) _) _) _) l) r) =>
+        if f == ``HAdd.hAdd then summands l ++ summands r
+        else if f == ``HMul.hMul then
+          match lit l, lit r with
+          | none, some c => [(l, c)]
+          | some c, none => [(r, c)]
+          | _, _ => [(e, 1)]
+        else [(e, 1)]
+    | e => [(e, 1)]
+  let sum (terms : List (Expr × Nat)) (const : Nat) : MetaM Expr := do
+    let mut acc : Option Expr := none
+    for (v, c) in terms do
+      let term ← if c == 1 then pure v else mkAppM ``HMul.hMul #[v, toExpr c]
+      acc ← match acc with
+        | none => pure (some term)
+        | some e => pure (some (← mkAppM ``HAdd.hAdd #[e, term]))
+    match acc with
+    | none => pure (toExpr const)
+    | some e => if const == 0 then pure e else mkAppM ``HAdd.hAdd #[e, toExpr const]
+  let digit (e : Expr) (c : Nat) : MetaM (Expr × Expr) := do -- `(x, a)` with `e = x * c + a`
+    let mut hi : List (Expr × Nat) := []
+    let mut lo : List (Expr × Nat) := []
+    let mut const := 0
+    for (v, k) in summands e do
+      match lit v with
+      | some n => const := const + n * k
+      | none => if k % c == 0 then hi := hi ++ [(v, k / c)] else lo := lo ++ [(v, k)]
+    pure (← sum hi (const / c), ← sum lo (const % c))
+  let prove (prop : Expr) (drop : Option FVarId) : TacticM (Option Expr) := do
+    Lean.Core.checkSystem "mir_split_digits"
+    let saved ← getGoals
+    try
+      let sg ← mkFreshExprMVar prop
+      let mut mvid := sg.mvarId!
+      match drop with
+      | some h => mvid ← pruneScratchOmegaGoal (← mvid.tryClear h) false
+      | none => mvid ← mvid.tryClearMany ((← getLCtx).foldl (init := #[]) fun ids d => ids.push d.fvarId)
+      setGoals [mvid]
+      evalTactic (← `(tactic| omega))
+      let solved := (← getGoals).isEmpty
+      setGoals saved
+      if solved then pure (some (← instantiateMVars sg)) else pure none
+    catch e =>
+      setGoals saved
+      rethrowIfAbort e
+      pure none
+  let step : TacticM Bool := withMainContext do
+    for decl in (← getLCtx) do
+      if !decl.isImplementationDetail then
+        let dTy ← instantiateMVars decl.type
+        if dTy.isAppOfArity ``Eq 3 && dTy.getAppArgs[0]!.isConstOf ``Nat then
+          let (l, r) := (dTy.getAppArgs[1]!, dTy.getAppArgs[2]!)
+          let strides := ((summands l ++ summands r).filterMap fun (v, c) =>
+            if c ≥ 2 && (lit v).isNone then some c else none).eraseDups
+          for c in strides.toArray.insertionSort (· > ·) do -- The widest digit first
+            let (x, a) ← digit l c
+            let (y, b) ← digit r c
+            let cE := toExpr c
+            if let some ha ← prove (← mkAppM ``LT.lt #[a, cE]) decl.fvarId then
+              if let some hb ← prove (← mkAppM ``LT.lt #[b, cE]) decl.fvarId then
+                let form (x a : Expr) : MetaM Expr := do mkAppM ``HAdd.hAdd #[← mkAppM ``HMul.hMul #[x, cE], a]
+                if let some hl ← prove (← mkEq l (← form x a)) none then
+                  if let some hr ← prove (← mkEq r (← form y b)) none then
+                    let pf ← mkAppM ``digit_eq_of_lt #[hl, hr, decl.toExpr, ha, hb]
+                    let g ← (← getMainGoal).assert `hdigit (← inferType pf) pf
+                    let (h, g) ← g.intro1P
+                    let subs ← (← g.tryClear decl.fvarId).cases h
+                    replaceMainGoal (subs.map (·.mvarId)).toList
+                    return true
+    pure false
+  let mut any := false
+  for _ in [:8] do
+    if (← step) then any := true else break
+  if !any then throwError "mir_split_digits: no digits to split"
+
 open Lean Elab Tactic Meta in
 /-- Recursively discharges structured VC goals (`∧`, `→`, `ite` splits via native `MVarId.byCases`,
     and `mir_word_mod` / `mir_mul_mono` / `omega`) with bounded `iteFuel` (`≤ 16`), bounded
@@ -941,6 +1036,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
             solveVcGoals (fuel - 1) iteFuel orderFuel
           setGoals []
           return
+    if (← runToCompletion (← `(tactic| (mir_word_mod; mir_split_digits; omega)))) then return -- Step 10b: Split a collision into its digits
     if (← runToCompletion (← `(tactic| (mir_word_mod; omega)))) then return -- Step 11: Strip `% 2^64` before `mir_mul_mono`
     if !needsMod then
       if (← runToCompletion (← `(tactic| (mir_mul_mono; omega)))) then return
