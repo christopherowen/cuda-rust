@@ -222,7 +222,7 @@ if warp::lane_id() == 0 {
 | `SharedArray` bounds, phase races, and `sync_threads`  | Enforced when annotated with `#[verify(...)]`                  |
 | Async TMA, `mbarrier` rings, 2-CTA DSMEM, `CLC`, `TMEM`| Enforced when annotated with `#[verify(...)]`                  |
 | Optimizer barrier safety (`convergent`)                | Enforced automatically on barriers, fences, and shuffles       |
-| Lanes that reach a warp shuffle, vote, or reduction    | Enforced in `#[verify]` kernels, which need `uniform_barriers` |
+| Lanes that reach a barrier, shuffle, vote, or reduction | Enforced in `#[verify]` kernels, which need `uniform_barriers` |
 | Warp-shuffle `mask` that names only some lanes         | Rejected in `#[verify]` kernels; else manual obligation        |
 | Raw pointer arithmetic and `DynamicSharedArray` bounds | Manual `unsafe` obligation                                     |
 | Floating-point rounding and value-level math formulas  | Outside safety scope (test against a reference oracle)         |

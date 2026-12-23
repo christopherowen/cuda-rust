@@ -4957,14 +4957,14 @@ fn edited_vote_loop(edits: &[(&str, &str)]) -> String {
 }
 
 #[test]
-fn warp_collectives_require_uniform_barriers_and_an_inlined_body() {
+fn collectives_and_barriers_require_uniform_barriers_and_an_inlined_body() {
     const NAME: &str = "halve_until_all_done";
     let lean =
         export_named_source(VOTE_LOOP, NAME).expect("transcribes a loop that ends on a vote");
     assert_eq!(lean.matches("(.cfgNote (.warpVoteSync ").count(), 1);
     assert_eq!(lean.matches("(.cfgNote (.warpExchange ").count(), 1);
 
-    // Without the clause nothing would check which lanes come, for a vote as for a shuffle or a call of one.
+    // Without the clause nothing would check which lanes come: to a vote, a shuffle or a call of one, or a barrier.
     let clause = ", verify_uniform_barriers: builtin.string \"true\"";
     let without_clause = WARP_REDUCE_FIXTURE.replace(clause, "");
     assert_ne!(without_clause, WARP_REDUCE_FIXTURE);
@@ -4976,6 +4976,8 @@ fn warp_collectives_require_uniform_barriers_and_an_inlined_body() {
     let with_call = format!(
         "slid = mir.call (d16) [] [callee: builtin.string \"_RNvNtCs1_11cuda_device6helper5slide\"]: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        {shuffle}"
     );
+    let with_barrier = format!("nvvm.barrier0 () [] []: <() -> ()>;\n        {shuffle}");
+    let with_cluster = format!("nvvm.cluster_sync () [] []: <() -> ()>;\n        {shuffle}");
     let start = VOTE_LOOP
         .find("    mir.func @_RNvNtCs1")
         .expect("a function");
@@ -4987,9 +4989,11 @@ fn warp_collectives_require_uniform_barriers_and_an_inlined_body() {
         (shuffle, "nvvm.shfl_sync_bfly_f32"),
         (with_vote.as_str(), "nvvm.vote_sync_any"),
         (with_call.as_str(), "nvvm.shfl_sync_down_i32"),
+        (with_barrier.as_str(), "nvvm.barrier0"),
+        (with_cluster.as_str(), "nvvm.cluster_sync"),
     ] {
         let error = export_named_source(&without_clause.replace(shuffle, new), "warp_reduce_sum")
-            .expect_err("a warp collective requires uniform_barriers")
+            .expect_err("a collective or barrier requires uniform_barriers")
             .to_string();
         assert!(
             error.contains(instruction) && error.contains("requires `uniform_barriers`"),

@@ -767,9 +767,9 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
 /// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe, all threads of a block
 ///   come to each barrier equally often, and all lanes that a mask names come to each warp shuffle,
-///   vote and reduction (required when the kernel uses one). All 32 lanes of every warp execute each
-///   register `mma` with selectors that PTX defines, so the kernel calls `wmma::mma_*` without
-///   `unsafe`
+///   vote and reduction (required when the kernel uses a barrier or one of these). All 32 lanes of
+///   every warp execute each register `mma` with selectors that PTX defines, so the kernel calls
+///   `wmma::mma_*` without `unsafe`
 /// - `tmem_lifecycle`: Blackwell `TMEM` bounds, warpgroup slices, and async order
 ///
 /// ```ignore

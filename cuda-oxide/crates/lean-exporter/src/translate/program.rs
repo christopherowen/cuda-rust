@@ -410,13 +410,14 @@ fn is_warp_collective(opid: &str) -> bool {
         .any(|prefix| opid.starts_with(prefix))
 }
 
+/// True for an instruction at which a lane waits for the rest of its block or cluster.
+fn is_block_barrier(opid: &str) -> bool {
+    opid.starts_with("nvvm.barrier") || matches!(opid, "nvvm.cluster_sync" | "nvvm.cluster_barrier")
+}
+
 /// True for a barrier of the block or cluster, and for a register `mma`, which all lanes must run too.
 fn is_block_meeting(opid: &str) -> bool {
-    opid.starts_with("nvvm.barrier")
-        || matches!(
-            opid,
-            "nvvm.cluster_sync" | "nvvm.cluster_barrier" | "nvvm.register_mma"
-        )
+    is_block_barrier(opid) || opid == "nvvm.register_mma"
 }
 
 /// The first warp collective or barrier in the body of `callee`, or in a function that it calls.
@@ -1667,6 +1668,12 @@ pub(super) fn translate_mir_program(
                 return Err(reject(
                     &opid,
                     "a warp collective (`warp::shuffle*`, `redux_sync_*`, `all`, `any`, `ballot`, `match_*`, `sync_mask`, `elect_sync`) in a #[verify] kernel requires `uniform_barriers`, which checks that every lane named in its mask reaches it",
+                ));
+            }
+            if is_block_barrier(&opid) && !spec.uniform_barriers {
+                return Err(reject(
+                    &opid,
+                    "a barrier (`thread::sync_threads()`, `cluster::cluster_sync()`) in a #[verify] kernel requires `uniform_barriers`, which checks that every thread that it waits for reaches it",
                 ));
             }
             match opid.as_str() {
