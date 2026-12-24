@@ -78,7 +78,7 @@ Almost all of the safety checking happens once when you build the kernel. Only t
   - Async DMA copies, producer-consumer ring buffers, 2-CTA cluster ranks, and Tensor Memory lifecycles happen in the right order.
 - **Checked once per launch (Host CPU)**:
   - Block and cluster dimensions match what the kernel declared.
-  - Runtime buffer sizes and unsigned scalar extents satisfy every `requires` relation in `#[launch_contract(requires = (...))]` (slice `.len()`, unsigned integer scalars, literals, `+`, `-`, `*`, and `>=`, `>`, `<=`, `<`, `==`, `!=`, evaluated with checked `u64` arithmetic and forwarded 1-to-1 into Lean 4).
+  - Runtime buffer sizes and unsigned scalar extents satisfy every `requires` relation in `#[launch_contract(requires = (...))]` (slice `.len()`, unsigned integer scalars, literals, `+`, `-`, `*`, and `>=`, `>`, `<=`, `<`, `==`, `!=`, evaluated with checked `u64` arithmetic and forwarded 1-to-1 into Lean 4). A relation may also name the launch's block counts `grid.x`, `grid.y`, and `grid.z`; those are checked at launch but not forwarded.
   - The launch grid is large enough when the kernel promises to write every output element.
 - **Paid per element on the GPU**:
   - **Nothing.** Proven bounds checks are stripped out before PTX codegen, so inner loops compile down to the exact same machine instructions as hand-written unchecked code.

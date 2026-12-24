@@ -9,7 +9,7 @@
 //! module macro must lower correctly: scalars, slice, raw device pointer, and
 //! `DisjointSlice` output.
 
-use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D, LaunchConfig2D};
 use cuda_device::{
     DisjointSlice, DynamicSharedArray, cuda_module, kernel, launch_bounds, launch_contract, thread,
 };
@@ -187,6 +187,42 @@ mod kernels {
             && let Some(out) = output.get_mut(index)
         {
             *out = input[i * stride] * 2.0;
+        }
+    }
+
+    /// Grid requirements: each block fills two rows, once. A grid with too few
+    /// blocks would leave the last rows as they were and fault nowhere, so the
+    /// launcher compares the rows with the blocks. The count that a caller
+    /// would round up stands as a product on the other side.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (output.len() == 128 * rows, rows <= 2 * grid.x),
+    )]
+    pub fn two_rows_a_block(rows: u32, value: u32, mut output: DisjointSlice<u32>) {
+        let index = thread::index_1d();
+        if index.get() < rows as usize * 128
+            && let Some(out) = output.get_mut(index)
+        {
+            *out = value;
+        }
+    }
+
+    /// The same along two axes: four blocks for each row of 256 elements.
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 2,
+        block = (64, 1, 1),
+        requires = (output.len() == 256 * rows, 4 <= grid.x, rows <= grid.y),
+    )]
+    pub fn four_blocks_a_row(rows: u32, mut output: DisjointSlice<u32, thread::Index2D<256>>) {
+        if let Some(index) = thread::index_2d::<256>()
+            && let Some(out) = output.get_mut(index)
+        {
+            *out = rows;
         }
     }
 
@@ -515,7 +551,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => panic!("expected SizeRequirementOverflow, got {other:?}"),
     }
 
-    // The two rejected launches left the stream healthy; a valid launch
+    // (d) A grid with one block too few is refused, and one that is just large
+    // enough runs. 63 rows need 32 blocks.
+    let mut rows_dev = DeviceBuffer::<u32>::zeroed(&stream, 63 * 128)?;
+    let too_few = module.prepare_two_rows_a_block(LaunchConfig1D::new(31, 256, 0))?;
+    match module.two_rows_a_block(&stream, &too_few, 63, 5, &mut rows_dev) {
+        Err(
+            error @ cuda_core::LaunchContractError::SizeRequirementViolated {
+                relation,
+                lhs,
+                rhs,
+                ..
+            },
+        ) => {
+            println!("rejected a grid that leaves rows out: {error}");
+            assert_eq!(relation, "rows <= 2 * grid.x");
+            assert_eq!((lhs, rhs), (63, 62));
+        }
+        other => panic!("expected SizeRequirementViolated, got {other:?}"),
+    }
+    let enough = module.prepare_two_rows_a_block(LaunchConfig1D::new(32, 256, 0))?;
+    module.two_rows_a_block(&stream, &enough, 63, 5, &mut rows_dev)?;
+    assert!(
+        rows_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .all(|&value| value == 5)
+    );
+
+    // The same along the second axis: nine rows, and then blocks for eight.
+    let mut wide_dev = DeviceBuffer::<u32>::zeroed(&stream, 9 * 256)?;
+    let too_few = module.prepare_four_blocks_a_row(LaunchConfig2D::new((4, 8), (64, 1), 0))?;
+    match module.four_blocks_a_row(&stream, &too_few, 9, &mut wide_dev) {
+        Err(cuda_core::LaunchContractError::SizeRequirementViolated {
+            relation, lhs, rhs, ..
+        }) => {
+            assert_eq!(relation, "rows <= grid.y");
+            assert_eq!((lhs, rhs), (9, 8));
+        }
+        other => panic!("expected SizeRequirementViolated, got {other:?}"),
+    }
+    let enough = module.prepare_four_blocks_a_row(LaunchConfig2D::new((4, 9), (64, 1), 0))?;
+    module.four_blocks_a_row(&stream, &enough, 9, &mut wide_dev)?;
+    assert!(
+        wide_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .all(|&value| value == 9)
+    );
+
+    // The rejected launches left the stream healthy; a valid launch
     // still succeeds afterwards.
     module.strided_scale(
         &stream,

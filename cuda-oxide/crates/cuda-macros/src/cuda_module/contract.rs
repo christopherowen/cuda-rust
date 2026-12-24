@@ -432,7 +432,8 @@ fn requires_grammar_help(params: &[CudaModuleParam]) -> String {
     format!(
         "each requires relation is one comparison (`>=`, `>`, `<=`, `<`, `==`, `!=`) between \
          expressions built from slice parameters as `<param>.len()`, unsigned integer scalar \
-         parameters (u8/u16/u32/u64/usize), integer literals, parentheses, and `+`, `-`, `*`; \
+         parameters (u8/u16/u32/u64/usize), the launch's block counts `grid.x`, `grid.y`, and \
+         `grid.z`, integer literals, parentheses, and `+`, `-`, `*`; \
          available operands: {available}"
     )
 }
@@ -488,10 +489,29 @@ fn requires_arithmetic_op(op: &syn::BinOp) -> bool {
     )
 }
 
+/// The axis that `grid.x`, `grid.y`, or `grid.z` names in a `requires`
+/// relation, or `None` for any other expression. This cannot shadow a kernel
+/// parameter called `grid`: relations never read a parameter's fields.
+fn requires_grid_axis(expr: &Expr) -> Option<usize> {
+    let Expr::Field(field) = expr else {
+        return None;
+    };
+    let (Expr::Path(base), syn::Member::Named(member)) = (&*field.base, &field.member) else {
+        return None;
+    };
+    if !base.path.is_ident("grid") {
+        return None;
+    }
+    ["x", "y", "z"].iter().position(|axis| member == axis)
+}
+
 /// Validates one side of a `requires` comparison: an arithmetic expression
 /// over `.len()` of slice-like parameters, unsigned integer scalar
-/// parameters, and integer literals.
+/// parameters, the launch's block counts, and integer literals.
 fn validate_requires_operand(expr: &Expr, params: &[CudaModuleParam]) -> syn::Result<()> {
+    if requires_grid_axis(expr).is_some() {
+        return Ok(());
+    }
     match expr {
         Expr::Lit(literal) => match &literal.lit {
             syn::Lit::Int(int) => {
@@ -690,6 +710,10 @@ fn render_requires_expr(expr: &Expr) -> String {
         Expr::MethodCall(call) => format!("{}.len()", render_requires_expr(&call.receiver)),
         Expr::Paren(paren) => format!("({})", render_requires_expr(&paren.expr)),
         Expr::Group(group) => render_requires_expr(&group.expr),
+        Expr::Field(field) => {
+            let member = &field.member;
+            format!("{}.{}", render_requires_expr(&field.base), quote!(#member))
+        }
         Expr::Binary(binary) => {
             let op = &binary.op;
             format!(
@@ -730,8 +754,11 @@ pub(super) fn generate_requires_checks(
         };
         let relation_text = render_requires_expr(relation);
         let op = &binary.op;
-        let lhs = requires_operand_tokens(&binary.left, access, &kernel_name, &relation_text);
-        let rhs = requires_operand_tokens(&binary.right, access, &kernel_name, &relation_text);
+        let operand = |side: &Expr| {
+            requires_operand_tokens(side, access, prepared_ident, &kernel_name, &relation_text)
+        };
+        let lhs = operand(&binary.left);
+        let rhs = operand(&binary.right);
         quote! {
             {
                 let #lhs_binding: u64 = #lhs;
@@ -792,13 +819,22 @@ pub(super) fn generate_requires_checks(
 }
 
 /// Transliterates one validated side of a `requires` comparison into a `u64`
-/// expression with checked arithmetic.
+/// expression with checked arithmetic. Block counts come from the prepared
+/// launch, so they are the ones that the driver gets.
 fn requires_operand_tokens(
     expr: &Expr,
     access: RequiresLenAccess,
+    prepared_ident: &Ident,
     kernel_name: &str,
     relation_text: &str,
 ) -> TokenStream2 {
+    if let Some(axis) = requires_grid_axis(expr) {
+        let axis = syn::Index::from(axis);
+        return quote! { (#prepared_ident.__raw_config().grid_dim.#axis as u64) };
+    }
+    let operand = |side: &Expr| {
+        requires_operand_tokens(side, access, prepared_ident, kernel_name, relation_text)
+    };
     match expr {
         Expr::Lit(literal) => {
             let syn::Lit::Int(int) = &literal.lit else {
@@ -826,15 +862,11 @@ fn requires_operand_tokens(
                 }
             }
         }
-        Expr::Paren(paren) => {
-            requires_operand_tokens(&paren.expr, access, kernel_name, relation_text)
-        }
-        Expr::Group(group) => {
-            requires_operand_tokens(&group.expr, access, kernel_name, relation_text)
-        }
+        Expr::Paren(paren) => operand(&paren.expr),
+        Expr::Group(group) => operand(&group.expr),
         Expr::Binary(binary) => {
-            let lhs = requires_operand_tokens(&binary.left, access, kernel_name, relation_text);
-            let rhs = requires_operand_tokens(&binary.right, access, kernel_name, relation_text);
+            let lhs = operand(&binary.left);
+            let rhs = operand(&binary.right);
             let checked = match binary.op {
                 syn::BinOp::Add(_) => quote! { checked_add },
                 syn::BinOp::Sub(_) => quote! { checked_sub },

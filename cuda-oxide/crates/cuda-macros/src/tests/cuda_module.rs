@@ -954,6 +954,61 @@ fn requires_relations_generate_overflow_safe_checks_in_checked_launchers_only() 
 }
 
 #[test]
+fn requires_relations_read_block_counts_from_the_prepared_launch() {
+    let expanded = expand_to_compact_string(parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(
+                domain = 2,
+                block = (256, 1, 1),
+                requires = (rows <= 2 * grid.x, 80 * output.len() <= grid.x * grid.y),
+            )]
+            pub fn two_rows_a_block(rows: u32, mut output: DisjointSlice<f32>) {}
+        }
+    });
+    assert!(expanded.contains("\"rows<=2*grid.x\""), "{expanded}");
+    assert!(
+        expanded.contains("\"80*output.len()<=grid.x*grid.y\""),
+        "{expanded}"
+    );
+    // The counts are widened before they are multiplied, with checked ops.
+    assert!(
+        expanded
+            .contains("2u64.checked_mul((__cuda_oxide_prepared.__raw_config().grid_dim.0asu64))"),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains(
+            "(__cuda_oxide_prepared.__raw_config().grid_dim.0asu64)\
+             .checked_mul((__cuda_oxide_prepared.__raw_config().grid_dim.1asu64))"
+        ),
+        "{expanded}"
+    );
+}
+
+#[test]
+fn requires_relations_accept_no_other_fields() {
+    for relation in [
+        "n <= grid.w",
+        "n <= block.x",
+        "n <= grid",
+        "grid.x.len() >= n",
+        "n.x <= 2",
+    ] {
+        let relation: syn::Expr = syn::parse_str(relation).unwrap();
+        let module: ItemMod = parse_quote! {
+            mod kernels {
+                #[kernel]
+                #[launch_contract(domain = 1, block = (256, 1, 1), requires = (#relation))]
+                pub fn fill(n: u32, mut c: DisjointSlice<f32>) {}
+            }
+        };
+        let error = expand_cuda_module(module).expect_err("only the grid's axes are fields");
+        assert!(error.to_string().contains("requires"), "{error}");
+    }
+}
+
+#[test]
 fn writes_all_elems_generates_host_grid_coverage_check_in_checked_launchers() {
     let module: ItemMod = parse_quote! {
         mod kernels {

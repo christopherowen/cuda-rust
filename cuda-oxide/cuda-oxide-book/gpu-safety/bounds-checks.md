@@ -104,7 +104,8 @@ pub fn sgemm_naive_views(
   sgemm_naive_views: size requirement `a.len() >= m * k` violated:
   left-hand side is 8192, right-hand side is 16384
   ```
-- **Feeds directly into `#[verify]`**: When paired with `#[verify(no_oob_idx(...))]`, Lean 4 uses `requires` preconditions to prove in-kernel indexing safe and erase `mir.assert` checks automatically.
+- **Can name the grid**: `grid.x`, `grid.y`, and `grid.z` are the block counts of the launch. A kernel whose blocks each write two rows, once, leaves the last rows as they were when it gets too few blocks, and nothing faults. `requires = (rows <= 2 * grid.x)` refuses that launch. There is no division, so a count that would be rounded up stands as a product on the other side.
+- **Feeds directly into `#[verify]`**: When paired with `#[verify(no_oob_idx(...))]`, Lean 4 uses `requires` preconditions to prove in-kernel indexing safe and erase `mir.assert` checks automatically. Relations that name the grid are checked at launch only.
 
 ---
 

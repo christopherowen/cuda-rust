@@ -705,9 +705,18 @@ pub fn launch_bounds(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Each relation is one comparison (`>=`, `>`, `<=`, `<`, `==`, `!=`) between
 /// expressions built from slice or `DisjointSlice` parameters as
 /// `<param>.len()`, unsigned integer scalar parameters (`u8`/`u16`/`u32`/
-/// `u64`/`usize`) used directly, integer literals, parentheses, and the
+/// `u64`/`usize`) used directly, the launch's block counts `grid.x`,
+/// `grid.y`, and `grid.z`, integer literals, parentheses, and the
 /// arithmetic operators `+`, `-`, `*`. Comma-separated relations are
 /// implicitly ANDed; each is checked separately with its own error.
+///
+/// A block count states how much work a launch covers. A kernel whose blocks
+/// each write two rows, once, leaves the rest of the rows as they were when
+/// the grid is too small, and nothing faults. With
+/// `requires = (rows <= 2 * grid.x)` the launcher refuses that launch. There
+/// is no division, so a block count that would be rounded up is written as a
+/// product on the other side, as here. The proofs of `#[verify(...)]` do not
+/// use a relation that names a block count.
 ///
 /// The grammar is deliberately tiny rather than arbitrary Rust, for two
 /// reasons. Every identifier is validated against the kernel's actual
