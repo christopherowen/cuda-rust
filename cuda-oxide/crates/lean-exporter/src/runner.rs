@@ -19,23 +19,16 @@
 
 use std::{
     env,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Monotonic per-process counter guaranteeing unique temp filenames when
 /// `verify_module_kernels` checks multiple kernels concurrently in one process.
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Process-wide lock serializing lazy `lake build` initialization when
-/// `CudaOxide.olean` is absent so concurrent kernel threads do not race.
-static LEAN_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 use dialect_mir::ops::MirFuncOp;
 use pliron::{
@@ -230,6 +223,24 @@ fn lean_library_needs_build(olean_file: &Path, lean_package_dir: &Path) -> bool 
         })
 }
 
+/// Wait until nobody else builds the library in `lean_package_dir`, and keep
+/// others from it until the file is dropped.
+///
+/// This is a lock on a file because Cargo starts one compiler process for each
+/// crate with kernels. Two `lake build` in one fresh checkout fail with missing
+/// `.olean` files. It also holds between threads, as each call opens the file.
+fn lock_lean_library(lean_package_dir: &Path) -> io::Result<File> {
+    let lake_dir = lean_package_dir.join(".lake");
+    fs::create_dir_all(&lake_dir)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lake_dir.join("cuda-oxide.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Ensure `CudaOxide.olean` is compiled and up to date inside `lean_package_dir`
 /// before invoking Lean on a generated kernel module.
 ///
@@ -249,9 +260,15 @@ pub fn ensure_lean_library_built(lean_package_dir: &Path) -> Result<(), ExportEr
         return Ok(());
     }
     let lake = find_lake_executable()?;
-    let _guard = LEAN_BUILD_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_lean_library(lean_package_dir).map_err(|e| {
+        reject(
+            "lean verifier",
+            format!(
+                "failed to lock the Lean library in {}: {e}",
+                lean_package_dir.display()
+            ),
+        )
+    })?;
     if !lean_library_needs_build(&olean_file, lean_package_dir) {
         return Ok(());
     }
