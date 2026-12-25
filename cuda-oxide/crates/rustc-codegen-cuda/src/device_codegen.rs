@@ -1432,14 +1432,18 @@ fn ptx_from_libnvvm(
     result: &mir_importer::CompilationResult,
     debug_kind: llvm_export::export::DebugKind,
 ) -> Result<DeviceCodegenArtifact, DeviceCodegenError> {
-    let ptx = crate::nvvm_ptx::compile(
-        &nvvm_ir.name,
-        &nvvm_ir.bytes,
-        &result.target,
-        result.allow_fma_contraction,
-        crate::finalizer_debug_policy(debug_kind),
-    )
-    .map_err(|error| DeviceCodegenError::PtxGeneration(error.to_string()))?;
+    let ptx = std::str::from_utf8(&nvvm_ir.bytes)
+        .map_err(|_| crate::nvvm_ptx::NvvmPtxError::NotText(nvvm_ir.name.clone()))
+        .and_then(|text| {
+            crate::nvvm_ptx::compile(
+                &nvvm_ir.name,
+                text,
+                &result.target,
+                result.allow_fma_contraction,
+                crate::finalizer_debug_policy(debug_kind),
+            )
+        })
+        .map_err(|error| DeviceCodegenError::PtxGeneration(error.to_string()))?;
     std::fs::write(&result.ptx_path, &ptx)?;
     let name = result.ptx_path.file_name().unwrap_or_default();
     Ok(DeviceCodegenArtifact {

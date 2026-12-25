@@ -5,11 +5,12 @@
 #
 # The unit tests cover the setting. What they can't say is whether libNVVM
 # accepts the IR and whether the build uses its result. So this builds a crate
-# with two kernels, one of them with a math function of libdevice, and reads the
-# `.ptx` file that the build leaves:
+# with two kernels, one of them with a math function of libdevice, and both with
+# a function of their own, and reads the `.ptx` file that the build leaves:
 #
 #   1. with `libnvvm` the PTX is NVIDIA's, has both kernels, and calls nothing
-#      that it doesn't define; ptxas makes a cubin of it;
+#      that it doesn't define; the function that both have inlined is gone;
+#      ptxas makes a cubin of it;
 #   2. another build in another directory gives the same bytes;
 #   3. with `llc` in the directory of 1 the PTX is LLVM's again, so a change of
 #      the setting rebuilds the crate;
@@ -58,12 +59,16 @@ TOML
 cat >"${CRATE}/src/main.rs" <<'RUST'
 use cuda_device::{DisjointSlice, kernel, thread};
 
+fn twice(value: f32) -> f32 {
+    value * 2.0
+}
+
 #[kernel]
 pub fn scale(input: &[f32], mut out: DisjointSlice<f32>) {
     let index = thread::index_1d();
     let i = index.get();
     if let Some(slot) = out.get_mut(index) {
-        *slot = input[i] * 2.0;
+        *slot = twice(input[i]);
     }
 }
 
@@ -72,7 +77,7 @@ pub fn waves(input: &[f32], mut out: DisjointSlice<f32>) {
     let index = thread::index_1d();
     let i = index.get();
     if let Some(slot) = out.get_mut(index) {
-        *slot = input[i].sin();
+        *slot = twice(input[i].sin());
     }
 }
 
@@ -124,6 +129,9 @@ for kernel in scale waves; do
 done
 if grep -n "^\.extern \.func" "${WORK}/first/ptx" | grep -v vprintf; then
     fail "first: the PTX lacks these functions"
+fi
+if grep -n "^\.visible \.func" "${WORK}/first/ptx"; then
+    fail "first: these functions are left, and no kernel calls them"
 fi
 echo "OK: libNVVM makes the PTX, with libdevice's functions in it"
 

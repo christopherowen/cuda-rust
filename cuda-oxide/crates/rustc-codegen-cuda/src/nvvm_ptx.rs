@@ -18,6 +18,7 @@ use cuda_artifact_finalizer::{
     PtxCompiler, PtxCompilerParseError,
 };
 use reserved_oxide_symbols::{MATERIALIZE_CUBIN_ENV, PTX_COMPILER_ENV};
+use std::collections::HashSet;
 use thiserror::Error;
 
 /// Reasons why libNVVM can't make a crate's PTX.
@@ -48,6 +49,9 @@ pub(crate) enum NvvmPtxError {
         #[source]
         source: FinalizerError,
     },
+
+    #[error("the NVVM IR of {0} is not text")]
+    NotText(String),
 
     #[error("libNVVM's result for {0} is not a PTX module")]
     NotPtx(String),
@@ -84,19 +88,68 @@ pub(crate) fn validate_request(
     Ok(())
 }
 
+/// Give every function that `@llvm.used` doesn't name internal linkage.
+///
+/// The exporter names there what the host or another module needs, and every
+/// other function has done its work once it is inlined. As in the `llc` path,
+/// this lets the optimizer drop it, which would otherwise leave a
+/// `.visible .func` that nothing calls. A module without the list stays as it is.
+fn keep_only_roots(nvvm_ir: &str) -> String {
+    let Some(used) = nvvm_ir
+        .lines()
+        .find_map(|line| line.strip_prefix("@llvm.used = "))
+    else {
+        return nvvm_ir.to_string();
+    };
+    let roots: HashSet<&str> = used.split('@').skip(1).filter_map(symbol).collect();
+    let mut kept = String::with_capacity(nvvm_ir.len() + nvvm_ir.len() / 64);
+    for line in nvvm_ir.split_inclusive('\n') {
+        let helper = line.strip_prefix("define ").filter(|definition| {
+            let name = definition
+                .split_once('@')
+                .and_then(|(_, rest)| symbol(rest));
+            name.is_some_and(|name| !roots.contains(name))
+        });
+        match helper {
+            Some(definition) => {
+                kept.push_str("define internal ");
+                kept.push_str(definition);
+            }
+            None => kept.push_str(line),
+        }
+    }
+    kept
+}
+
+/// The global name at the start of `text`, which follows an `@`: a word, or
+/// anything in quotes.
+fn symbol(text: &str) -> Option<&str> {
+    let name = match text.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.0,
+        None => {
+            let end = text
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "-$._".contains(c)))
+                .unwrap_or(text.len());
+            &text[..end]
+        }
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 /// Compile the NVVM IR of one crate to PTX text.
 pub(crate) fn compile(
     name: &str,
-    nvvm_ir: &[u8],
+    nvvm_ir: &str,
     target: &str,
     allow_fma_contraction: bool,
     debug_policy: DebugPolicy,
 ) -> Result<String, NvvmPtxError> {
+    let nvvm_ir = keep_only_roots(nvvm_ir);
     let options = FinalizationOptions::new(target.parse()?)
         .with_fma_contraction(allow_fma_contraction)
         .with_debug_policy(debug_policy);
     let ptx = NvvmCompiler::discover()
-        .and_then(|compiler| compiler.compile_nvvm_ir_to_ptx(name, nvvm_ir, &options))
+        .and_then(|compiler| compiler.compile_nvvm_ir_to_ptx(name, nvvm_ir.as_bytes(), &options))
         .map_err(|source| NvvmPtxError::Compilation {
             name: name.to_string(),
             source,
@@ -136,6 +189,38 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_module_lists_as_used_stays_public() {
+        let module = "declare float @__nv_fmaf(float, float, float)\n\
+            define void @scale(ptr %v0) #0 {\n  call void @scale_row()\n}\n\
+            define { ptr, i64 } @scale_row() {\n}\n\
+            define void @\"odd, name\"() {\n}\n\
+            define void @\"other name\"() {\n}\n\
+            define ptr @scale2(ptr @scale) {\n}\n";
+        let used = "@llvm.used = appending global [2 x ptr] [ptr @scale, ptr @\"odd, name\"], \
+            section \"llvm.metadata\"\n";
+        let kept = keep_only_roots(&format!("{module}{used}"));
+        let definitions: Vec<_> = kept
+            .lines()
+            .filter(|line| line.starts_with("define"))
+            .collect();
+        assert_eq!(
+            definitions,
+            [
+                "define void @scale(ptr %v0) #0 {",
+                "define internal { ptr, i64 } @scale_row() {",
+                "define void @\"odd, name\"() {",
+                "define internal void @\"other name\"() {",
+                "define internal ptr @scale2(ptr @scale) {",
+            ]
+        );
+        assert_eq!(
+            kept.replace("define internal ", "define "),
+            format!("{module}{used}")
+        );
+        assert_eq!(keep_only_roots(module), module);
+    }
+
+    #[test]
     fn a_request_for_nvvm_ir_or_another_backend_is_refused() {
         use PtxCompiler::{LibNvvm, Llc};
         assert!(validate_request(LibNvvm, false, true).is_ok());
@@ -153,7 +238,7 @@ mod tests {
     #[test]
     fn an_unknown_target_is_refused_before_the_toolkit_is_needed() {
         assert!(matches!(
-            compile("demo", b"; no module", "sm_wrong", true, DebugPolicy::None),
+            compile("demo", "; no module", "sm_wrong", true, DebugPolicy::None),
             Err(NvvmPtxError::InvalidTarget(_))
         ));
     }
