@@ -6,7 +6,8 @@
 # matching mark in the PTX. The pre-opt inline_intent.ll shows the attribute
 # on each definition. The PTX shows what opt made of it: the `noinline`
 # helpers stay real functions that the entry reaches with `call.uni`, the
-# `alwaysinline` helper leaves no function behind, and the const-generic
+# `alwaysinline` helper and a closure without an attribute leave no function
+# behind, and the const-generic
 # `#[device]` helper (whose macro-added `#[inline(never)]` is a host-side
 # boundary only) folds its factor into an immediate. A regression in either
 # direction fails compile-only CI.
@@ -108,6 +109,9 @@ require_define_keyword "plain #[inline(never)] helper" 'inline_intent__never_add
 require_define_keyword "non-generic #[inline(never)] #[device] helper" 'never_dev' noinline
 require_define_keyword "plain #[inline] helper" 'inline_intent__hint_mul' inlinehint
 require_define_keyword "plain #[inline(always)] helper" 'inline_intent__always_sub' alwaysinline
+require_define_keyword "closure without an attribute" '_RNC[A-Za-z0-9_]*reference0[A-Za-z0-9_]*' alwaysinline
+require_define_keyword "large closure" '_RNC[A-Za-z0-9_]*mixed0[A-Za-z0-9_]*' alwaysinline
+require_define_keyword "#[inline(never)] closure" '_RNC[A-Za-z0-9_]*references_0[A-Za-z0-9_]*' noinline
 forbid_define_keywords "const-generic #[device] helper" '(.*cuda_oxide_device_[0-9a-f]+_)?scale_by[A-Za-z0-9_.$]*'
 
 # PTX: the noinline helpers survive opt as functions the entry calls.
@@ -125,10 +129,20 @@ fi
 # `@llvm.used`, but the entry must not call it: its factor 4.0 (0f40800000)
 # is an immediate in the entry instead.
 forbid_ptx_function "alwaysinline helper" 'inline_intent__always_sub'
+forbid_ptx_function "closure without an attribute" '_RNC[A-Za-z0-9_]*reference0[A-Za-z0-9_]*'
+require_ptx_function "noinline closure" '_RNC[A-Za-z0-9_]*references_0[A-Za-z0-9_]*'
 if entry_body intent | grep -E 'scale_by' >/dev/null; then
     echo "error: the intent entry still calls the const-generic #[device] helper in ${ptx}" >&2
     exit 1
 fi
 require_entry_shape intent "folded const-generic factor" '0f40800000'
+
+# PTX: a closure far above LLVM's threshold, called four times. If it stayed a
+# function, the locals that it captures would be in local memory.
+require_entry_shape large_closure "rounds of the closure" 'mul\.lo'
+if entry_body large_closure | grep -E 'call|__local_depot|\.local' >/dev/null; then
+    echo "error: large_closure calls its closure, or keeps what that captures in local memory, in ${ptx}" >&2
+    exit 1
+fi
 
 echo "inline_intent code shape: PASS"

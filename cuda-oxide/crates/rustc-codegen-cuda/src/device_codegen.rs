@@ -1103,14 +1103,21 @@ pub fn generate_device_code<'tcx>(
     // stable_mir context, since the query lives on `rustc_middle::TyCtxt` and
     // is not exposed through stable_mir. Every variant is preserved (as rustc's
     // LLVM backend does): helper boundaries, `#[inline(never)]` ones included,
-    // must not depend entirely on later optimizer heuristics. The one exception
-    // is the collector boundary `#[device]` adds to generic device functions.
+    // must not depend entirely on later optimizer heuristics. There are two
+    // exceptions. One is the collector boundary `#[device]` adds to generic
+    // device functions. The other is a closure without an attribute, which is
+    // always inlined: it takes what it captures by reference, so as a call it
+    // moves its caller's locals from registers to local memory. A closure that a
+    // kernel uses several times is above LLVM's threshold sooner than any
+    // function that is written as one. `#[inline(never)]` on it still holds.
     let inline_intents: Vec<Option<dialect_mir::attributes::InlineIntentAttr>> = functions
         .iter()
         .map(|func| {
             use dialect_mir::attributes::InlineIntentAttr;
             use rustc_attr_ir::InlineAttr;
-            match tcx.codegen_fn_attrs(func.instance.def_id()).inline {
+            let def_id = func.instance.def_id();
+            match tcx.codegen_fn_attrs(def_id).inline {
+                InlineAttr::None if tcx.is_closure_like(def_id) => Some(InlineIntentAttr::Always),
                 InlineAttr::None => None,
                 InlineAttr::Hint => Some(InlineIntentAttr::Hint),
                 InlineAttr::Always | InlineAttr::Force { .. } => Some(InlineIntentAttr::Always),
