@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cutlass_toolchain;
-use cuda_artifact_finalizer::{DevicePayloads, PtxAssembler};
-use reserved_oxide_symbols::EMBED_ENV;
+use cuda_artifact_finalizer::{DevicePayloads, NvvmCompiler, PtxAssembler, PtxCompiler};
+use reserved_oxide_symbols::{EMBED_ENV, PTX_COMPILER_ENV};
 
 use super::*;
 
@@ -190,9 +190,13 @@ pub(super) const CUTLASS_DIGEST_FINGERPRINT_ENV: &str =
 /// fingerprint; no process gets it.
 pub(super) const PTXAS_DIGEST_FINGERPRINT_ENV: &str = "CUDA_OXIDE_INTERNAL_PTXAS_SHA256";
 
+/// Digest of the libNVVM and libdevice that make the PTX. Only in the
+/// fingerprint; no process gets it.
+pub(super) const LIBNVVM_DIGEST_FINGERPRINT_ENV: &str = "CUDA_OXIDE_INTERNAL_LIBNVVM_SHA256";
+
 /// Include the content identity of the tools that make embedded device code
-/// (the selected CUTLASS compiler, `ptxas`) in the semantic environment seen by
-/// Cargo.
+/// (the selected CUTLASS compiler, `ptxas`, libNVVM) in the semantic environment
+/// seen by Cargo.
 pub(super) fn inherited_process_env_with_tool_identities(
     ctx: &Context,
 ) -> BTreeMap<String, Vec<u8>> {
@@ -205,7 +209,43 @@ pub(super) fn inherited_process_env_with_tool_identities(
         inherited_compiler_path.as_deref(),
     );
     augment_env_with_ptxas_identity(ctx, &mut inherited, |name| std::env::var_os(name));
+    augment_env_with_libnvvm_identity(
+        ctx,
+        &mut inherited,
+        |name| std::env::var_os(name),
+        || {
+            let compiler = NvvmCompiler::discover().map_err(|error| error.to_string())?;
+            Ok(compiler.provenance_digest())
+        },
+    );
     inherited
+}
+
+/// When libNVVM makes the PTX, record which libNVVM and libdevice do, so that
+/// another toolkit rebuilds the device code.
+pub(super) fn augment_env_with_libnvvm_identity(
+    ctx: &Context,
+    inherited: &mut BTreeMap<String, Vec<u8>>,
+    mut get_env: impl FnMut(&str) -> Option<OsString>,
+    discover: impl FnOnce() -> Result<Option<[u8; 32]>, String>,
+) {
+    let compiler = get_env(PTX_COMPILER_ENV)
+        .or_else(|| project_config_env(ctx, PTX_COMPILER_ENV).map(OsString::from))
+        // The backend reports a value that names no compiler.
+        .and_then(|value| value.to_str()?.parse::<PtxCompiler>().ok());
+    if compiler != Some(PtxCompiler::LibNvvm) {
+        return;
+    }
+    let digest = match discover() {
+        Ok(digest) => {
+            digest.map_or_else(|| "unavailable".to_string(), |digest| digest_hex(&digest))
+        }
+        Err(error) => format!("unavailable:{error}"),
+    };
+    inherited.insert(
+        LIBNVVM_DIGEST_FINGERPRINT_ENV.to_string(),
+        digest.into_bytes(),
+    );
 }
 
 /// When the bundle gets a cubin from `ptxas`, record which `ptxas` the backend

@@ -566,6 +566,7 @@ extra-rustflags = ["--cfg", "my_device_cfg"]
 short-pointers = false   # OptiX programs; see below
 ptx-version = "9.2"      # `ptx_asm!` newer than llc; see below
 embed = "cubin"          # assemble the PTX in the build; see below
+ptx-compiler = "libnvvm" # the PTX comes from the toolkit, not llc; see below
 
 [env]
 MY_BUILD_FLAG = "1"
@@ -670,6 +671,34 @@ r590, 9.2: r595, 9.5: r620).
 
 The setting is for PTX that `llc` writes. NVVM IR/LTOIR output, cubins made from
 it, and the CUTLASS backend have no such header and don't use it.
+
+### PTX from libNVVM
+
+`llc` of LLVM makes the PTX by default. With
+
+```toml
+ptx-compiler = "libnvvm"
+```
+
+(or `CUDA_OXIDE_PTX_COMPILER=libnvvm` in the environment; both together in this
+file are a config error) libNVVM of the CUDA Toolkit makes it, the optimizer and
+code generator behind nvcc. The result is still PTX, written to the same `.ptx`
+file, and `embed` works as before. Kernels with many live values can end up with
+fewer register spills; `cargo oxide` prints those with `embed = "cubin"` for
+kernels with `#[launch_bounds]`, and `ptxas -v` for all.
+
+- libNVVM is the one that `LIBNVVM_PATH` names, or else that of the toolkit, and
+  libdevice the one that `CUDA_OXIDE_LIBDEVICE` names, or else that of the
+  toolkit. Their digest is part of the codegen fingerprint, so another toolkit
+  rebuilds the device code.
+- The options are `-arch=compute_<XX> -fma=1`, `-fma=0` with `--no-fmad`, and
+  `-g -opt=0` with full device debug information.
+- The build needs the architecture: pass `--arch` or set `default-arch`.
+- The `.version` of the PTX is the newest one of that toolkit, and `ptx-version`
+  has no effect. A driver older than the toolkit refuses such PTX, so use
+  `embed = "cubin"` for it.
+- `--emit-nvvm-ir`, `--materialize-cubin` and the CUTLASS backend make something
+  other than PTX and are an error together with it.
 
 ### Cubins from `ptxas`
 

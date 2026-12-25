@@ -89,11 +89,19 @@ impl FinalizationOptions {
     }
 
     pub(crate) fn nvvm_compile_options(&self) -> Vec<String> {
-        let mut options = vec![
-            format!("-arch={}", self.target.compute()),
-            "-gen-lto".to_string(),
-            self.fma_option().to_string(),
-        ];
+        self.nvvm_options(&["-gen-lto"])
+    }
+
+    /// Options for compiling NVVM IR to PTX. Line tables need no option of
+    /// their own: libNVVM writes them when the IR has them.
+    pub(crate) fn nvvm_ptx_options(&self) -> Vec<String> {
+        self.nvvm_options(&[])
+    }
+
+    fn nvvm_options(&self, output: &[&str]) -> Vec<String> {
+        let mut options = vec![format!("-arch={}", self.target.compute())];
+        options.extend(output.iter().map(|option| option.to_string()));
+        options.push(self.fma_option().to_string());
         if self.debug == DebugPolicy::Full {
             options.push("-g".to_string());
             options.push("-opt=0".to_string());

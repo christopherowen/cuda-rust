@@ -292,6 +292,7 @@
 //! | `CUDA_OXIDE_TARGET`               | Override GPU target (e.g., `sm_90a`) |
 //! | `CUDA_OXIDE_DEVICE_CODEGEN_CRATE` | Filter device owner crate names      |
 //! | `CUDA_OXIDE_EMBED`                | `ptx`, `cubin` or `cubin+ptx`        |
+//! | `CUDA_OXIDE_PTX_COMPILER`         | `llc` or `libnvvm`                   |
 //!
 //! ## Module Structure
 //!
@@ -336,6 +337,7 @@ mod device_codegen;
 mod embed;
 mod generated_intrinsics;
 mod materialize;
+mod nvvm_ptx;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind};
@@ -742,6 +744,17 @@ impl CodegenBackend for CudaCodegenBackend {
                 let payloads = embed::payloads_from_env().unwrap_or_else(|error| {
                     tcx.dcx().fatal(format!("[rustc_codegen_cuda] {error}"))
                 });
+                let ptx_compiler = nvvm_ptx::compiler_from_env()
+                    .and_then(|compiler| {
+                        let wants_nvvm_ir = materialization_request.is_some()
+                            || std::env::var_os("CUDA_OXIDE_EMIT_NVVM_IR").is_some();
+                        let native = matches!(device_backend, mir_importer::DeviceBackend::Native);
+                        nvvm_ptx::validate_request(compiler, wants_nvvm_ir, native)?;
+                        Ok(compiler)
+                    })
+                    .unwrap_or_else(|error| {
+                        tcx.dcx().fatal(format!("[rustc_codegen_cuda] {error}"))
+                    });
                 if self.config.verbose {
                     eprintln!("[rustc_codegen_cuda] Compiling device code via cuda-oxide...");
                 }
@@ -794,6 +807,7 @@ impl CodegenBackend for CudaCodegenBackend {
                         mlir_output: self.config.mlir_output.clone(),
                         mlir_profile: self.config.mlir_profile.clone(),
                         device_backend: device_backend.clone(),
+                        ptx_compiler,
                         verbose: self.config.verbose,
                         dump_rustc_mir: self.config.dump_rustc_mir,
                         dump_mir_dialect: self.config.dump_mir_dialect,

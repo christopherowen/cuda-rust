@@ -2428,10 +2428,12 @@ fn named_settings_in_the_config_become_the_backend_env() {
     };
 
     assert_eq!(
-        env_of("ptx-version = \"9.2\"\nembed = \"cubin+ptx\"\n").unwrap(),
+        env_of("ptx-version = \"9.2\"\nembed = \"cubin+ptx\"\nptx-compiler = \"libnvvm\"\n")
+            .unwrap(),
         [
             ("CUDA_OXIDE_PTX_VERSION".to_string(), "9.2".to_string()),
             ("CUDA_OXIDE_EMBED".to_string(), "cubin+ptx".to_string()),
+            ("CUDA_OXIDE_PTX_COMPILER".to_string(), "libnvvm".to_string()),
         ]
     );
     for (text, reason) in [
@@ -2443,6 +2445,11 @@ fn named_settings_in_the_config_become_the_backend_env() {
         ),
         ("embed = true\n", "must be a string"),
         ("embed = \"elf\"\n", "invalid device payload `elf`"),
+        ("ptx-compiler = \"nvcc\"\n", "invalid PTX compiler `nvcc`"),
+        (
+            "ptx-compiler = \"llc\"\n[env]\nCUDA_OXIDE_PTX_COMPILER = \"llc\"\n",
+            "sets both",
+        ),
         (
             "embed = \"cubin\"\n[env]\nCUDA_OXIDE_EMBED = \"cubin\"\n",
             "sets both",
@@ -3890,6 +3897,46 @@ fn fingerprint_env_tracks_ptxas_only_for_embedded_cubins() {
     fs::remove_file(&ptxas).unwrap();
     assert_ne!(digest("cubin", None).unwrap(), first);
     fs::remove_dir_all(root).unwrap();
+}
+
+/// The digest of libNVVM is in the fingerprint when it makes the PTX, and only
+/// then. An inherited `CUDA_OXIDE_PTX_COMPILER` outranks the config.
+#[test]
+fn fingerprint_env_tracks_libnvvm_only_when_it_makes_the_ptx() {
+    let digest =
+        |config: &str, inherited: Option<&str>, found: Result<Option<[u8; 32]>, String>| {
+            let ctx = test_context(OxideConfig {
+                env: vec![("CUDA_OXIDE_PTX_COMPILER".to_string(), config.to_string())],
+                ..OxideConfig::default()
+            });
+            let mut environment = BTreeMap::new();
+            augment_env_with_libnvvm_identity(
+                &ctx,
+                &mut environment,
+                |name| {
+                    inherited
+                        .filter(|_| name == "CUDA_OXIDE_PTX_COMPILER")
+                        .map(Into::into)
+                },
+                || found,
+            );
+            environment
+                .remove(LIBNVVM_DIGEST_FINGERPRINT_ENV)
+                .map(|digest| String::from_utf8(digest).unwrap())
+        };
+
+    assert_eq!(
+        digest("libnvvm", None, Ok(Some([0xab; 32]))).unwrap(),
+        "ab".repeat(32)
+    );
+    assert!(digest("llc", Some("libnvvm"), Ok(Some([1; 32]))).is_some());
+    assert_eq!(digest("libnvvm", Some("llc"), Ok(Some([1; 32]))), None);
+    assert_eq!(digest("llc", None, Ok(Some([1; 32]))), None);
+    assert_eq!(digest("libnvvm", None, Ok(None)).unwrap(), "unavailable");
+    assert_eq!(
+        digest("libnvvm", None, Err("no toolkit".to_string())).unwrap(),
+        "unavailable:no toolkit"
+    );
 }
 
 #[test]

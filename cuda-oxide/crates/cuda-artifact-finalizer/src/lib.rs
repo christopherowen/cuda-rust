@@ -18,6 +18,7 @@ mod options;
 mod payloads;
 mod provenance;
 mod ptx;
+mod ptx_compiler;
 mod validation;
 
 pub use diagnostics::KernelResourceUsage;
@@ -35,6 +36,7 @@ pub use provenance::{
     MaterializerHandshakeV1, PinnedToolProvenance, ToolFileIdentity, ToolProvenance, recipe_digest,
 };
 pub use ptx::PtxAssembler;
+pub use ptx_compiler::{PtxCompiler, PtxCompilerParseError};
 pub use validation::is_valid_cubin;
 
 use provenance::common_provenance_digest;

@@ -36,5 +36,6 @@ forces a full rehash on the next build.
 Consumers:
 
 - `cargo-oxide` and `rustc-codegen-cuda`, for build-time materialization and
-  for the cubins of `CUDA_OXIDE_EMBED`;
+  for the cubins of `CUDA_OXIDE_EMBED` and the PTX of
+  `CUDA_OXIDE_PTX_COMPILER=libnvvm`;
 - `cuda-host`, for the runtime path.

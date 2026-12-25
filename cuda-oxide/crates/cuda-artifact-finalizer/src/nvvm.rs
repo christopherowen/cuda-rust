@@ -116,6 +116,44 @@ impl NvvmCompiler {
         nvvm_ir: &[u8],
         options: &FinalizationOptions,
     ) -> Result<Vec<u8>, FinalizerError> {
+        // libdevice must precede user IR so the plan, diagnostics, and
+        // provenance all use one deterministic module order.
+        self.compile(module_name, nvvm_ir, options, |program| {
+            program.add_module(&self.libdevice, "libdevice.10.bc")?;
+            program.add_module(nvvm_ir, module_name)?;
+            program.compile(&as_strs(&options.nvvm_compile_options()))
+        })
+    }
+
+    /// Compile one NVVM IR module, and what it needs of libdevice, into PTX.
+    ///
+    /// The PTX is what nvcc's optimizer and code generator make of the module.
+    /// Its `.version` is the newest one that this toolkit knows.
+    pub fn compile_nvvm_ir_to_ptx(
+        &self,
+        module_name: &str,
+        nvvm_ir: &[u8],
+        options: &FinalizationOptions,
+    ) -> Result<Vec<u8>, FinalizerError> {
+        let mut ptx = self.compile(module_name, nvvm_ir, options, |program| {
+            program.add_module(nvvm_ir, module_name)?;
+            program.add_module_lazily(&self.libdevice, "libdevice.10.bc")?;
+            program.compile(&as_strs(&options.nvvm_ptx_options()))
+        })?;
+        // PTX comes back as a C string.
+        while ptx.last() == Some(&0) {
+            ptx.pop();
+        }
+        Ok(ptx)
+    }
+
+    fn compile(
+        &self,
+        module_name: &str,
+        nvvm_ir: &[u8],
+        options: &FinalizationOptions,
+        run: impl Fn(&mut Program<'_>) -> Result<Vec<u8>, libnvvm_sys::NvvmError>,
+    ) -> Result<Vec<u8>, FinalizerError> {
         validate_name(module_name)?;
         if nvvm_ir.is_empty() {
             return Err(FinalizerError::EmptyInput {
@@ -129,18 +167,11 @@ impl NvvmCompiler {
             || {
                 validate_nvvm_frontend(&self.tool.library, options)?;
 
-                let mut program = Program::new(&self.tool.library)?;
-                // libdevice must precede user IR so the plan, diagnostics, and
-                // provenance all use one deterministic module order.
-                program.add_module(&self.libdevice, "libdevice.10.bc")?;
-                program.add_module(nvvm_ir, module_name)?;
-
                 // Compilation is the authoritative acceptance boundary.
                 // nvvmVerifyProgram rejects atomic loads and stores that the
                 // same libNVVM installation can compile successfully.
-                let compile = options.nvvm_compile_options();
-                let compile_refs = compile.iter().map(String::as_str).collect::<Vec<_>>();
-                Ok(program.compile(&compile_refs)?)
+                let mut program = Program::new(&self.tool.library)?;
+                Ok(run(&mut program)?)
             },
         )
     }
@@ -161,6 +192,10 @@ impl NvvmCompiler {
             &libnvvm,
         ))
     }
+}
+
+fn as_strs(options: &[String]) -> Vec<&str> {
+    options.iter().map(String::as_str).collect()
 }
 
 fn current_nvvm_tool_digest(tool: &LoadedNvvmTool) -> Option<[u8; 32]> {
@@ -428,6 +463,22 @@ entry:
         );
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires discoverable CUDA Toolkit libNVVM and libdevice"]
+    fn live_ptx_has_the_kernel_and_ends_without_a_nul() {
+        let compiler = NvvmCompiler::discover().unwrap();
+        let options = FinalizationOptions::new("sm_120a".parse().unwrap());
+        let ptx = compiler
+            .compile_nvvm_ir_to_ptx("atomic-load.ll", MODERN_ATOMIC_LOAD_NVVM_IR, &options)
+            .unwrap();
+        let ptx = String::from_utf8(ptx).unwrap();
+        assert!(ptx.contains(".target sm_120a"), "{ptx}");
+        assert!(ptx.contains(".entry"), "{ptx}");
+        assert!(!ptx.contains('\0'));
+        // Nothing of libdevice is needed here, so nothing of it shows.
+        assert!(!ptx.contains("__nv_"), "{ptx}");
     }
 
     #[test]

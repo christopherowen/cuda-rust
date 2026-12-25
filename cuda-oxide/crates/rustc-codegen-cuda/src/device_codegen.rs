@@ -94,6 +94,7 @@
 //! and is negligible compared to actual compilation time.
 
 use crate::collector::{CollectedFunction, DeviceExternDecl};
+use cuda_artifact_finalizer::PtxCompiler;
 use llvm_export::ops::{
     DebugInlinedScope, DebugSourcePosition, DebugSourceScope, DebugSourceScopeLocation,
     DebugSourceScopeMap,
@@ -357,6 +358,8 @@ pub struct DeviceCodegenConfig {
     pub mlir_profile: Option<String>,
     /// Device artifact backend selected by the rustc frontend.
     pub device_backend: mir_importer::DeviceBackend,
+    /// Which compiler makes the PTX (`CUDA_OXIDE_PTX_COMPILER`).
+    pub ptx_compiler: PtxCompiler,
     /// Print verbose progress to stderr.
     pub verbose: bool,
     /// Dump raw rustc MIR before translation.
@@ -375,6 +378,7 @@ impl Default for DeviceCodegenConfig {
             mlir_output: None,
             mlir_profile: None,
             device_backend: mir_importer::DeviceBackend::Native,
+            ptx_compiler: PtxCompiler::default(),
             verbose: false,
             dump_rustc_mir: false,
             dump_mir_dialect: false,
@@ -1034,6 +1038,7 @@ pub fn generate_device_code<'tcx>(
     let mlir_output = config.mlir_output.clone();
     let mlir_profile = config.mlir_profile.clone();
     let device_backend = config.device_backend.clone();
+    let ptx_compiler = config.ptx_compiler;
     let verbose = config.verbose;
     let show_rustc_mir = config.dump_rustc_mir;
     let show_mir = config.dump_mir_dialect;
@@ -1237,8 +1242,10 @@ pub fn generate_device_code<'tcx>(
             )
             .collect();
 
-        // Check for NVVM IR mode (set by cargo oxide --emit-nvvm-ir)
-        let emit_nvvm_ir = std::env::var("CUDA_OXIDE_EMIT_NVVM_IR").is_ok();
+        // Check for NVVM IR mode (set by cargo oxide --emit-nvvm-ir). libNVVM
+        // reads the same IR when it makes the PTX.
+        let emit_nvvm_ir = std::env::var("CUDA_OXIDE_EMIT_NVVM_IR").is_ok()
+            || ptx_compiler == PtxCompiler::LibNvvm;
 
         if verbose {
             eprintln!(
@@ -1321,6 +1328,19 @@ pub fn generate_device_code<'tcx>(
         Ok(pipeline_result) => match pipeline_result {
             Ok(compilation_result) => {
                 let artifact = read_compilation_artifact(&compilation_result)?;
+                let artifact = match artifact {
+                    Some(artifact)
+                        if ptx_compiler == PtxCompiler::LibNvvm
+                            && artifact.kind == DeviceCodegenArtifactKind::NvvmIr =>
+                    {
+                        Some(ptx_from_libnvvm(
+                            &artifact,
+                            &compilation_result,
+                            debug_kind,
+                        )?)
+                    }
+                    artifact => artifact,
+                };
                 let ptx_content = match artifact.as_ref() {
                     Some(artifact) if artifact.kind == DeviceCodegenArtifactKind::Ptx => {
                         Some(String::from_utf8(artifact.bytes.clone()).map_err(|e| {
@@ -1404,6 +1424,29 @@ fn device_debug_kind_with_override(
         | DebugInfo::Limited
         | DebugInfo::Full => llvm_export::export::DebugKind::LineTables,
     }
+}
+
+/// Compile the crate's NVVM IR to PTX and write it where `llc` would have.
+fn ptx_from_libnvvm(
+    nvvm_ir: &DeviceCodegenArtifact,
+    result: &mir_importer::CompilationResult,
+    debug_kind: llvm_export::export::DebugKind,
+) -> Result<DeviceCodegenArtifact, DeviceCodegenError> {
+    let ptx = crate::nvvm_ptx::compile(
+        &nvvm_ir.name,
+        &nvvm_ir.bytes,
+        &result.target,
+        result.allow_fma_contraction,
+        crate::finalizer_debug_policy(debug_kind),
+    )
+    .map_err(|error| DeviceCodegenError::PtxGeneration(error.to_string()))?;
+    std::fs::write(&result.ptx_path, &ptx)?;
+    let name = result.ptx_path.file_name().unwrap_or_default();
+    Ok(DeviceCodegenArtifact {
+        kind: DeviceCodegenArtifactKind::Ptx,
+        name: name.to_string_lossy().into_owned(),
+        bytes: ptx.into_bytes(),
+    })
 }
 
 fn read_compilation_artifact(

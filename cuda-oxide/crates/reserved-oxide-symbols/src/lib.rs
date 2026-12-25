@@ -91,6 +91,11 @@ pub const PTX_VERSION_ENV: &str = "CUDA_OXIDE_PTX_VERSION";
 /// the environment.
 pub const EMBED_ENV: &str = "CUDA_OXIDE_EMBED";
 
+/// Which compiler makes the PTX: `llc` (the default) or `libnvvm` of the CUDA
+/// Toolkit. Set by cargo-oxide from `ptx-compiler` in `.cargo/cuda-oxide.toml`
+/// or inherited from the environment.
+pub const PTX_COMPILER_ENV: &str = "CUDA_OXIDE_PTX_COMPILER";
+
 /// Optional comma-separated filter selecting crates that may own device code.
 pub const DEVICE_CODEGEN_CRATE_ENV: &str = "CUDA_OXIDE_DEVICE_CODEGEN_CRATE";
 

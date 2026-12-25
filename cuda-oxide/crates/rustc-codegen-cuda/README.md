@@ -116,6 +116,7 @@ These are set automatically by `cargo oxide`. For manual invocations, all four a
 | `CUDA_OXIDE_PTX_VERSION`             | PTX version of the module header, as `9.2`  |
 | `CUDA_OXIDE_EMBED`                   | `ptx` (default), `cubin` or `cubin+ptx`     |
 | `CUDA_OXIDE_PTXAS`                   | `ptxas` for the embedded cubin              |
+| `CUDA_OXIDE_PTX_COMPILER`            | `llc` (default) or `libnvvm`                |
 
 `CUDA_OXIDE_DEBUG` overrides the DWARF level rustc's `-C debuginfo` would
 imply: `0`/`off`/`none`, `1`/`line`/`lines`/`line-tables`/`line-tables-only`,
@@ -157,6 +158,12 @@ the loader prefers. Without `CUDA_OXIDE_PTXAS` it takes the `ptxas` of the CUDA
 Toolkit. `embed = "cubin"` in `.cargo/cuda-oxide.toml` sets it; the
 [cargo-oxide README](../cargo-oxide/README.md#cubins-from-ptxas) has the details.
 `scripts/check-embedded-cubin.sh` tests it with a real `ptxas`.
+
+`CUDA_OXIDE_PTX_COMPILER=libnvvm` makes the PTX with libNVVM and libdevice of
+the CUDA Toolkit instead of `llc`. The artifact stays PTX, so `CUDA_OXIDE_EMBED`
+works as before. `ptx-compiler = "libnvvm"` in `.cargo/cuda-oxide.toml` sets it;
+the [cargo-oxide README](../cargo-oxide/README.md#ptx-from-libnvvm) has the
+details. `scripts/check-libnvvm-ptx.sh` tests it with a real toolkit.
 
 `cargo oxide --arch <sm_XX>` sets `CUDA_OXIDE_TARGET`. When it is unset,
 PTX output auto-detects the required target from generated LLVM IR.

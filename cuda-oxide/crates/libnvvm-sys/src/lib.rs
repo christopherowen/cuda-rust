@@ -169,6 +169,8 @@ pub struct LibNvvm {
     destroy_program: unsafe extern "C" fn(*mut NvvmProgram) -> NvvmResult,
     add_module:
         unsafe extern "C" fn(NvvmProgram, *const c_char, usize, *const c_char) -> NvvmResult,
+    lazy_add_module:
+        unsafe extern "C" fn(NvvmProgram, *const c_char, usize, *const c_char) -> NvvmResult,
     verify_program: unsafe extern "C" fn(NvvmProgram, c_int, *const *const c_char) -> NvvmResult,
     compile_program: unsafe extern "C" fn(NvvmProgram, c_int, *const *const c_char) -> NvvmResult,
     get_compiled_result_size: unsafe extern "C" fn(NvvmProgram, *mut usize) -> NvvmResult,
@@ -275,6 +277,7 @@ impl LibNvvm {
                 create_program: resolve(&lib, "nvvmCreateProgram")?,
                 destroy_program: resolve(&lib, "nvvmDestroyProgram")?,
                 add_module: resolve(&lib, "nvvmAddModuleToProgram")?,
+                lazy_add_module: resolve(&lib, "nvvmLazyAddModuleToProgram")?,
                 verify_program: resolve(&lib, "nvvmVerifyProgram")?,
                 compile_program: resolve(&lib, "nvvmCompileProgram")?,
                 get_compiled_result_size: resolve(&lib, "nvvmGetCompiledResultSize")?,
@@ -416,6 +419,31 @@ impl<'a> Program<'a> {
         };
         let log = self.try_log();
         check(self.nvvm, r, "nvvmAddModuleToProgram", log)
+    }
+
+    /// Add a module of which the program takes only what its other modules
+    /// need. Wraps `nvvmLazyAddModuleToProgram`.
+    ///
+    /// libNVVM makes the symbols of such a module internal, so none of them
+    /// shows in the result. This is how libdevice goes into a program that is
+    /// compiled to PTX: [`Program::add_module`] would leave every function of
+    /// it in the PTX.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` contains an interior NUL byte.
+    pub fn add_module_lazily(&mut self, ir: &[u8], name: &str) -> Result<(), NvvmError> {
+        let cname = CString::new(name).expect("module name has interior NUL");
+        let r = unsafe {
+            (self.nvvm.lazy_add_module)(
+                self.handle,
+                ir.as_ptr() as *const c_char,
+                ir.len(),
+                cname.as_ptr(),
+            )
+        };
+        let log = self.try_log();
+        check(self.nvvm, r, "nvvmLazyAddModuleToProgram", log)
     }
 
     /// Verify all modules for the supplied target and options, returning
